@@ -1,0 +1,779 @@
+//! Pure-Lin RFC 3986 URL, query string, percent-encoding, and `application/x-www-form-urlencoded` parser and builder.
+
+import std.strings
+
+fun HexVal(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
+	if b >= b'a' && b <= b'f' { return 10 + (b - b'a') as I64 }
+	if b >= b'A' && b <= b'F' { return 10 + (b - b'A') as I64 }
+	-1
+}
+
+fun AppendPctHex(sb: StringBuilder, b: U8) {
+	let hex = "0123456789ABCDEF"
+	let v = b as I64
+	sb.AppendByte(b'%')
+	sb.AppendByte(hex.ByteAt(v >> 4 & 15))
+	sb.AppendByte(hex.ByteAt(v & 15))
+}
+
+fun IsAlpha(b: U8) -> Bool {
+	b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z'
+}
+
+fun IsDigit(b: U8) -> Bool {
+	b >= b'0' && b <= b'9'
+}
+
+fun IsUnreserved(b: U8) -> Bool {
+	IsAlpha(b) || IsDigit(b) || b == b'-' || b == b'_' || b == b'.' || b == b'~'
+}
+
+fun IsSubDelim(b: U8) -> Bool {
+	b == b'!' || b == b'$' || b == b'&' || b == b'\'' || b == b'(' || b == b')' || b == b'*' || b == b'+' || b == b',' || b == b';' || b == b'='
+}
+
+fun IsSegmentSafe(b: U8) -> Bool {
+	IsUnreserved(b) || IsSubDelim(b) || b == b'@'
+}
+
+fun IsFullPathSafe(b: U8) -> Bool {
+	IsSegmentSafe(b) || b == b'/' || b == b':'
+}
+
+fun IsUserinfoSafe(b: U8) -> Bool {
+	IsUnreserved(b) || IsSubDelim(b)
+}
+
+fun IsFragmentSafe(b: U8) -> Bool {
+	IsFullPathSafe(b) || b == b'?'
+}
+
+fun IndexOfByte(s: String, target: U8) -> I64 {
+	var i = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == target { return i }
+		i += 1
+	}
+	-1
+}
+
+fun LastIndexOfByte(s: String, target: U8) -> I64 {
+	var i = s.Len() - 1
+	for i >= 0 {
+		if s.ByteAt(i) == target { return i }
+		i -= 1
+	}
+	-1
+}
+
+/// Escapes `s` for safe inclusion in a URL query parameter or `application/x-www-form-urlencoded` payload (`' '` becomes `'+'`).
+pub fun QueryEscape(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b' ' {
+			sb.AppendByte(b'+')
+		} else if IsUnreserved(b) {
+			sb.AppendByte(b)
+		} else {
+			AppendPctHex(sb, b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun UnescapeInternal(s: String, plusAsSpace: Bool) -> String ! String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'%' {
+			if i + 2 >= s.Len() { return .Err("url: incomplete percent-encoding") }
+			let hi = HexVal(s.ByteAt(i + 1))
+			let lo = HexVal(s.ByteAt(i + 2))
+			if hi < 0 || lo < 0 {
+				return .Err("url: invalid hex digit in percent-encoding")
+			}
+			sb.AppendByte((hi << 4 | lo) as U8)
+			i += 3
+		} else if b == b'+' && plusAsSpace {
+			sb.AppendByte(b' ')
+			i += 1
+		} else {
+			sb.AppendByte(b)
+			i += 1
+		}
+	}
+	.Ok(sb.Build())
+}
+
+/// Unescapes a query or form-encoded string (`'+'` becomes `' '` and `%XX` becomes the corresponding byte).
+pub fun QueryUnescape(s: String) -> String ! String {
+	UnescapeInternal(s, true)
+}
+
+/// Escapes a single URL path segment (`'/'`, `'?'`, `'#'`, `':'`, `' '` and non-ASCII bytes are percent-encoded).
+pub fun PathEscape(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if IsSegmentSafe(b) {
+			sb.AppendByte(b)
+		} else {
+			AppendPctHex(sb, b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Unescapes a percent-encoded path or URI component (`'+'` is preserved literally).
+pub fun PathUnescape(s: String) -> String ! String {
+	UnescapeInternal(s, false)
+}
+
+fun EscapeFullPath(p: String, allowLeadingColon: Bool) -> String {
+	let sb = StringBuilder.New()
+	var seenSlash = false
+	var i = 0
+	for i < p.Len() {
+		let b = p.ByteAt(i)
+		if b == b'/' {
+			seenSlash = true
+			sb.AppendByte(b)
+		} else if b == b':' && !allowLeadingColon && !seenSlash {
+			AppendPctHex(sb, b)
+		} else if IsFullPathSafe(b) {
+			sb.AppendByte(b)
+		} else {
+			AppendPctHex(sb, b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun EscapeUserinfo(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if IsUserinfoSafe(b) {
+			sb.AppendByte(b)
+		} else {
+			AppendPctHex(sb, b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun EscapeFragment(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if IsFragmentSafe(b) {
+			sb.AppendByte(b)
+		} else {
+			AppendPctHex(sb, b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun EscapeHost(host: String) -> String {
+	let isV6 = IndexOfByte(host, b':') >= 0
+	let sb = StringBuilder.New()
+	if isV6 {
+		sb.AppendByte(b'[')
+	}
+	var i = 0
+	for i < host.Len() {
+		let b = host.ByteAt(i)
+		if isV6 && b == b':' {
+			sb.AppendByte(b':')
+		} else if IsUnreserved(b) || IsSubDelim(b) {
+			sb.AppendByte(b)
+		} else {
+			AppendPctHex(sb, b)
+		}
+		i += 1
+	}
+	if isV6 {
+		sb.AppendByte(b']')
+	}
+	sb.Build()
+}
+
+/// Multi-value key-value map for URL query parameters and `application/x-www-form-urlencoded` payloads.
+pub struct Values {
+	pub entries: Map[String, List[String]]
+}
+
+def Values {
+	/// Creates an empty `Values` map.
+	pub fun New() -> Values {
+		Values{ entries: [:] }
+	}
+
+	/// Returns the first value associated with `key`, or `""` if absent.
+
+	pub fun Get(self, key: String) -> String {
+		self.GetOr(key, "")
+	}
+
+	/// Returns the first value associated with `key`, or `fallback` if absent.
+
+	pub fun GetOr(self, key: String, fallback: String) -> String {
+		let list = self.entries.GetOr(key, [])
+		if list.Len() > 0 {
+			list[0]
+		} else {
+			fallback
+		}
+	}
+
+	/// Returns a fresh list containing all values associated with `key`.
+
+	pub fun GetAll(self, key: String) -> List[String] {
+		let src = self.entries.GetOr(key, [])
+		let copy: List[String] = []
+		for item in src {
+			copy.Push(item)
+		}
+		copy
+	}
+
+	/// Returns `true` if `key` exists in `self`.
+
+	pub fun Has(self, key: String) -> Bool {
+		self.entries.Has(key)
+	}
+
+	/// Replaces any existing values for `key` with the single value `val`.
+
+	pub fun Set(var self, key: String, val: String) {
+		self.entries.Set(key, [val])
+	}
+
+	/// Appends `val` to the list of values associated with `key`.
+
+	pub fun Add(var self, key: String, val: String) {
+		let list = self.entries.GetOr(key, [])
+		list.Push(val)
+		self.entries.Set(key, list)
+	}
+
+	/// Removes `key` and all its values, returning `true` if `key` was present.
+
+	pub fun Del(var self, key: String) -> Bool {
+		self.entries.Delete(key)
+	}
+
+	/// Returns all keys sorted lexicographically.
+
+	pub fun Keys(self) -> List[String] {
+		var ks = self.entries.Keys()
+		ks.Sort()
+		ks
+	}
+
+	/// Returns the number of distinct keys.
+
+	pub fun Len(self) -> I64 {
+		self.entries.Len()
+	}
+
+	/// Encodes `self` into deterministic `key=value&...` query/form format sorted by key.
+
+	pub fun Encode(self) -> String {
+		let ks = self.Keys()
+		let sb = StringBuilder.New()
+		var first = true
+		for k in ks {
+			let ek = QueryEscape(k)
+			let vs = self.entries.GetOr(k, [])
+			for v in vs {
+				if !first {
+					sb.AppendByte(b'&')
+				}
+				first = false
+				sb.Append(ek)
+				sb.AppendByte(b'=')
+				sb.Append(QueryEscape(v))
+			}
+		}
+		sb.Build()
+	}
+}
+
+fun ParsePairs(raw: String) -> Values ! String {
+	var out = Values.New()
+	var pos = 0
+	for pos <= raw.Len() {
+		var amp = pos
+		for amp < raw.Len() && raw.ByteAt(amp) != b'&' {
+			amp += 1
+		}
+		let part = raw.Slice(pos, amp)
+		pos = amp + 1
+		if part.Len() == 0 { continue }
+		let eq = IndexOfByte(part, b'=')
+		if eq < 0 {
+			let k = try QueryUnescape(part)
+			out.Add(k, "")
+		} else {
+			let k = try QueryUnescape(part.Slice(0, eq))
+			let v = try QueryUnescape(part.Slice(eq + 1, part.Len()))
+			out.Add(k, v)
+		}
+	}
+	.Ok(out)
+}
+
+/// Parses a URL query string (with or without a leading `'?'`) into `Values`.
+pub fun ParseQuery(query: String) -> Values ! String {
+	let q = if query.StartsWith("?") { query.Slice(1, query.Len()) } else { query }
+	ParsePairs(q)
+}
+
+/// Parses an `application/x-www-form-urlencoded` body into `Values`.
+pub fun ParseForm(body: String) -> Values ! String {
+	ParsePairs(body)
+}
+
+/// Removes `.` and `..` dot-segments from a URL path according to RFC 3986 §5.2.4.
+pub fun CleanPath(path: String) -> String {
+	if path == "" { return "" }
+	var inp = path
+	let out: List[String] = []
+	for inp.Len() > 0 {
+		// A. Remove leading `../` or `./`
+		if inp.StartsWith("../") {
+			inp = inp.Slice(3, inp.Len())
+		} else if inp.StartsWith("./") {
+			inp = inp.Slice(2, inp.Len())
+		} else if inp.StartsWith("/./") {
+			// B. Replace leading `/./` or `/.` with `/`
+			inp = inp.Slice(2, inp.Len())
+		} else if inp == "/." {
+			inp = "/"
+		} else if inp.StartsWith("/../") {
+			// C. Replace leading `/../` or `/..` with `/` and pop last output segment
+			inp = inp.Slice(3, inp.Len())
+			if out.Len() > 0 {
+				_ = out.Pop()
+			}
+		} else if inp == "/.." {
+			inp = "/"
+			if out.Len() > 0 {
+				_ = out.Pop()
+			}
+		} else if inp == "." || inp == ".." {
+			// D. Remove standalone `.` or `..`
+			inp = ""
+		} else {
+			// E. Move first path segment (including any initial `/`) to output
+			var start = 0
+			if inp.ByteAt(0) == b'/' {
+				start = 1
+			}
+			var slash = start
+			for slash < inp.Len() && inp.ByteAt(slash) != b'/' {
+				slash += 1
+			}
+			out.Push(inp.Slice(0, slash))
+			inp = inp.Slice(slash, inp.Len())
+		}
+	}
+	let sb = StringBuilder.New()
+	for seg in out {
+		sb.Append(seg)
+	}
+	sb.Build()
+}
+
+/// Parsed RFC 3986 URL / URI reference.
+pub struct Url {
+	pub scheme: String = ""
+	pub opaque: String = ""
+	pub hasAuthority: Bool = false
+	pub hasUser: Bool = false
+	pub hasPassword: Bool = false
+	pub username: String = ""
+	pub password: String = ""
+	pub host: String = ""
+	pub port: String = ""
+	pub path: String = ""
+	pub rawQuery: String = ""
+	pub fragment: String = ""
+}
+
+fun ValidatePort(port: String) -> I64 ! String {
+	if port.Len() == 0 { return .Ok(0) }
+	var acc: I64 = 0
+	var i = 0
+	for i < port.Len() {
+		let b = port.ByteAt(i)
+		if !IsDigit(b) { return .Err("url: non-numeric port") }
+		acc = acc * 10 + (b - b'0') as I64
+		if acc > 65535 { return .Err("url: port out of range (1..65535)") }
+		i += 1
+	}
+	if acc <= 0 { return .Err("url: port out of range (1..65535)") }
+	.Ok(acc)
+}
+
+fun ExtractScheme(s: String) -> struct(String, String) ! String {
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b':' {
+			if i == 0 { return .Err("url: missing protocol scheme") }
+			return .Ok(.(s.Slice(0, i).ToLower(), s.Slice(i + 1, s.Len())))
+		}
+		if i == 0 {
+			if !IsAlpha(b) { return .Ok(.("", s)) }
+		} else {
+			if !IsAlpha(b) && !IsDigit(b) && b != b'+' && b != b'-' && b != b'.' {
+				return .Ok(.("", s))
+			}
+		}
+		i += 1
+	}
+	.Ok(.("", s))
+}
+
+/// Parses an absolute or relative RFC 3986 URL / URI reference.
+pub fun Parse(raw: String) -> Url ! String {
+	var ci = 0
+	for ci < raw.Len() {
+		let c = raw.ByteAt(ci)
+		if c < 0x20 as U8 || c == 0x7F as U8 {
+			return .Err("url: invalid control character in URL")
+		}
+		ci += 1
+	}
+	if raw == "*" { return .Ok(Url{ path: "*" }) }
+
+	var rest = raw
+	var fragment = ""
+	let hashIdx = IndexOfByte(rest, b'#')
+	if hashIdx >= 0 {
+		fragment = try PathUnescape(rest.Slice(hashIdx + 1, rest.Len()))
+		rest = rest.Slice(0, hashIdx)
+	}
+
+	let sp = try ExtractScheme(rest)
+	let scheme = sp.0
+	rest = sp.1
+
+	var rawQuery = ""
+	let qIdx = IndexOfByte(rest, b'?')
+	if qIdx >= 0 {
+		rawQuery = rest.Slice(qIdx + 1, rest.Len())
+		rest = rest.Slice(0, qIdx)
+	}
+
+	if rest.StartsWith("//") {
+		let afterSlashes = rest.Slice(2, rest.Len())
+		let slashIdx = IndexOfByte(afterSlashes, b'/')
+		let authority = if slashIdx >= 0 { afterSlashes.Slice(0, slashIdx) } else { afterSlashes }
+		let rawPath = if slashIdx >= 0 { afterSlashes.Slice(slashIdx, afterSlashes.Len()) } else { "" }
+
+		var hasUser = false
+		var hasPassword = false
+		var username = ""
+		var password = ""
+		var hostport = authority
+
+		let atIdx = LastIndexOfByte(authority, b'@')
+		if atIdx >= 0 {
+			hasUser = true
+			let userinfo = authority.Slice(0, atIdx)
+			hostport = authority.Slice(atIdx + 1, authority.Len())
+			let colonIdx = IndexOfByte(userinfo, b':')
+			if colonIdx >= 0 {
+				hasPassword = true
+				username = try PathUnescape(userinfo.Slice(0, colonIdx))
+				password = try PathUnescape(userinfo.Slice(colonIdx + 1, userinfo.Len()))
+			} else {
+				username = try PathUnescape(userinfo)
+			}
+		}
+
+		var host = ""
+		var port = ""
+		if hostport.StartsWith("[") {
+			let closeIdx = IndexOfByte(hostport, b']')
+			if closeIdx < 0 { return .Err("url: missing closing ']' in IPv6 host") }
+			let inner = hostport.Slice(1, closeIdx)
+			if inner.Len() == 0 || IndexOfByte(inner, b':') < 0 {
+				return .Err("url: invalid IPv6 host literal")
+			}
+			host = (try PathUnescape(inner)).ToLower()
+			let tail = hostport.Slice(closeIdx + 1, hostport.Len())
+			if tail.Len() > 0 {
+				if !tail.StartsWith(":") {
+					return .Err("url: unexpected characters after IPv6 host")
+				}
+				port = tail.Slice(1, tail.Len())
+				_ = try ValidatePort(port)
+			}
+		} else {
+			if IndexOfByte(hostport, b'[') >= 0 || IndexOfByte(hostport, b']') >= 0 {
+				return .Err("url: invalid bracket in host")
+			}
+			let firstColon = IndexOfByte(hostport, b':')
+			if firstColon >= 0 {
+				let lastColon = LastIndexOfByte(hostport, b':')
+				if firstColon != lastColon {
+					return .Err("url: IPv6 host must be enclosed in '[' and ']'")
+				}
+				host = (try PathUnescape(hostport.Slice(0, firstColon))).ToLower()
+				port = hostport.Slice(firstColon + 1, hostport.Len())
+				_ = try ValidatePort(port)
+			} else {
+				host = (try PathUnescape(hostport)).ToLower()
+			}
+		}
+
+		let decodedPath = try PathUnescape(rawPath)
+		return .Ok(Url{
+			scheme: scheme
+			hasAuthority: true
+			hasUser: hasUser
+			hasPassword: hasPassword
+			username: username
+			password: password
+			host: host
+			port: port
+			path: decodedPath
+			rawQuery: rawQuery
+			fragment: fragment
+		})
+	}
+
+	if scheme != "" && rest != "" && !rest.StartsWith("/") {
+		return .Ok(Url{
+			scheme: scheme
+			opaque: rest
+			rawQuery: rawQuery
+			fragment: fragment
+		})
+	}
+
+	let decodedPath = try PathUnescape(rest)
+	.Ok(Url{
+		scheme: scheme
+		path: decodedPath
+		rawQuery: rawQuery
+		fragment: fragment
+	})
+}
+
+fun MergePaths(base: Url, relPath: String) -> String {
+	if (base.hasAuthority || base.host != "") && base.path == "" {
+		return "/" + relPath
+	}
+	let slash = LastIndexOfByte(base.path, b'/')
+	if slash < 0 { return relPath }
+	base.path.Slice(0, slash + 1) + relPath
+}
+
+def Url {
+	/// Returns `true` if the URL specifies a scheme (e.g. `https`).
+	pub fun IsAbs(self) -> Bool {
+		self.scheme != ""
+	}
+
+	/// Formats the host and optional port (`example.com:8080` or `[::1]:8080`).
+
+	pub fun HostPort(self) -> String {
+		if self.host == "" && self.port == "" { return "" }
+		let h = if IndexOfByte(self.host, b':') >= 0 { "[" + self.host + "]" } else { self.host }
+		if self.port != "" {
+			h + ":" + self.port
+		} else {
+			h
+		}
+	}
+
+	/// Returns the explicit port number, or the standard port for `http`/`ws` (80), `https`/`wss` (443), `ftp` (21), or `0` if unknown.
+
+	pub fun EffectivePort(self) -> I64 {
+		if self.port != "" {
+			if let .Ok(p) = ValidatePort(self.port) {
+				return p
+			}
+		}
+		if self.scheme == "http" || self.scheme == "ws" { return 80 }
+		if self.scheme == "https" || self.scheme == "wss" { return 443 }
+		if self.scheme == "ftp" { return 21 }
+		0
+	}
+
+	/// Parses `self.rawQuery` into `Values`.
+
+	pub fun Query(self) -> Values ! String {
+		ParseQuery(self.rawQuery)
+	}
+
+	/// Returns a copy of `self` with `rawQuery` set to `vals.Encode()`.
+
+	pub fun WithQuery(self, vals: Values) -> Url {
+		var next = self
+		next.rawQuery = vals.Encode()
+		next
+	}
+
+	/// Returns the encoded `path[?query]` suitable for an HTTP request line (defaults empty path to `"/"`).
+
+	pub fun RequestUri(self) -> String {
+		if self.opaque != "" {
+			var res = self.opaque
+			if self.rawQuery != "" {
+				res = res + "?" + self.rawQuery
+			}
+			return res
+		}
+		var ep = EscapeFullPath(self.path, true)
+		if ep == "" {
+			ep = "/"
+		}
+		if self.rawQuery != "" {
+			ep + "?" + self.rawQuery
+		} else {
+			ep
+		}
+	}
+
+	/// Appends one or more path segments to `self.path`, cleaning `.` and `..` segments.
+
+	pub fun JoinPath(self, segments: List[String]) -> Url {
+		var next = self
+		if segments.Len() == 0 { return next }
+		let sb = StringBuilder.New()
+		sb.Append(self.path)
+		for seg in segments {
+			if seg == "" { continue }
+			if sb.Len() == 0 || !sb.Build().EndsWith("/") {
+				if !seg.StartsWith("/") {
+					sb.AppendByte(b'/')
+				}
+			} else if seg.StartsWith("/") {
+				sb.Append(seg.Slice(1, seg.Len()))
+				continue
+			}
+			sb.Append(seg)
+		}
+		let joined = sb.Build()
+		var cleaned = CleanPath(joined)
+		if (self.hasAuthority || self.host != "") && cleaned != "" && !cleaned.StartsWith("/") {
+			cleaned = "/" + cleaned
+		}
+		next.path = cleaned
+		next
+	}
+
+	/// Resolves a relative or absolute reference `refUrl` against base URL `self` per RFC 3986 §5.2.
+
+	pub fun Resolve(self, refUrl: Url) -> Url {
+		if refUrl.scheme != "" {
+			var out = refUrl
+			if out.opaque == "" {
+				out.path = CleanPath(out.path)
+			}
+			return out
+		}
+		var out = Url{ scheme: self.scheme; fragment: refUrl.fragment }
+		if refUrl.hasAuthority || refUrl.host != "" || refUrl.hasUser {
+			out.hasAuthority = true
+			out.hasUser = refUrl.hasUser
+			out.hasPassword = refUrl.hasPassword
+			out.username = refUrl.username
+			out.password = refUrl.password
+			out.host = refUrl.host
+			out.port = refUrl.port
+			out.path = CleanPath(refUrl.path)
+			out.rawQuery = refUrl.rawQuery
+			return out
+		}
+		out.hasAuthority = self.hasAuthority
+		out.hasUser = self.hasUser
+		out.hasPassword = self.hasPassword
+		out.username = self.username
+		out.password = self.password
+		out.host = self.host
+		out.port = self.port
+		if refUrl.path == "" {
+			out.path = self.path
+			out.rawQuery = if refUrl.rawQuery != "" { refUrl.rawQuery } else { self.rawQuery }
+		} else {
+			if refUrl.path.StartsWith("/") {
+				out.path = CleanPath(refUrl.path)
+			} else {
+				out.path = CleanPath(MergePaths(self, refUrl.path))
+			}
+			out.rawQuery = refUrl.rawQuery
+		}
+		out
+	}
+
+	/// Serializes `self` back into a valid RFC 3986 URL string.
+
+	pub fun ToString(self) -> String {
+		if self.path == "*" && self.scheme == "" && self.host == "" && self.rawQuery == "" && self.fragment == "" {
+			return "*"
+		}
+		let sb = StringBuilder.New()
+		if self.scheme != "" {
+			sb.Append(self.scheme.ToLower())
+			sb.AppendByte(b':')
+		}
+		if self.opaque != "" {
+			sb.Append(self.opaque)
+		} else {
+			let hasAuth = self.hasAuthority || self.host != "" || self.hasUser
+			if hasAuth {
+				sb.Append("//")
+				if self.hasUser || self.username != "" || self.hasPassword {
+					sb.Append(EscapeUserinfo(self.username))
+					if self.hasPassword {
+						sb.AppendByte(b':')
+						sb.Append(EscapeUserinfo(self.password))
+					}
+					sb.AppendByte(b'@')
+				}
+				if self.host != "" {
+					sb.Append(EscapeHost(self.host))
+				}
+				if self.port != "" {
+					sb.AppendByte(b':')
+					sb.Append(self.port)
+				}
+			}
+			var p = self.path
+			if hasAuth && p != "" && !p.StartsWith("/") {
+				p = "/" + p
+			}
+			let allowLeadingColon = self.scheme != "" || hasAuth
+			sb.Append(EscapeFullPath(p, allowLeadingColon))
+		}
+		if self.rawQuery != "" {
+			sb.AppendByte(b'?')
+			sb.Append(self.rawQuery)
+		}
+		if self.fragment != "" {
+			sb.AppendByte(b'#')
+			sb.Append(EscapeFragment(self.fragment))
+		}
+		sb.Build()
+	}
+}

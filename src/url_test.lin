@@ -1,0 +1,178 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestPercentAndQueryEscaping(t: ^testing.Test) {
+	let raw = "hello world+100%&key=你好/path?x#y"
+	let qe = QueryEscape(raw)
+	t.Equal(qe, "hello+world%2B100%25%26key%3D%E4%BD%A0%E5%A5%BD%2Fpath%3Fx%23y")
+	let qu = match QueryUnescape(qe) {
+		.Ok(s) => s
+		.Err(e) => e
+	}
+	t.Equal(qu, raw)
+
+	let seg = "a/b c+d?e#f:g"
+	let pe = PathEscape(seg)
+	t.Equal(pe, "a%2Fb%20c+d%3Fe%23f%3Ag")
+	let pu = match PathUnescape(pe) {
+		.Ok(s) => s
+		.Err(e) => e
+	}
+	t.Equal(pu, seg)
+
+	if let .Ok(_) = QueryUnescape("bad%2") {
+		t.Fail("expected error on truncated percent escape")
+	}
+	if let .Ok(_) = PathUnescape("bad%ZZ") {
+		t.Fail("expected error on non-hex percent escape")
+	}
+}
+
+@Test
+fun TestQueryAndFormValues(t: ^testing.Test) {
+	let q = match ParseQuery("?tag=lin&page=2&tag=web+wasm&empty&q=hello+world") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Values.New()
+		}
+	}
+	t.Equal(q.Len(), 4)
+	t.Equal(q.Get("page"), "2")
+	t.Equal(q.Get("q"), "hello world")
+	t.Equal(q.Get("empty"), "")
+	t.Assert(q.Has("empty"), "bare flag key should exist")
+	t.Equal(q.GetOr("missing", "default"), "default")
+
+	let tags = q.GetAll("tag")
+	t.Equal(tags.Len(), 2)
+	t.Equal(tags[0], "lin")
+	t.Equal(tags[1], "web wasm")
+
+	t.Equal(q.Encode(), "empty=&page=2&q=hello+world&tag=lin&tag=web+wasm")
+
+	var form = match ParseForm("user=alice%40example.com&role=admin") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Values.New()
+		}
+	}
+	t.Equal(form.Get("user"), "alice@example.com")
+	form.Set("role", "owner")
+	form.Add("scope", "read")
+	form.Add("scope", "write")
+	_ = form.Del("user")
+	t.Assert(!form.Has("user"), "deleted key should be absent")
+	t.Equal(form.Encode(), "role=owner&scope=read&scope=write")
+}
+
+@Test
+fun TestParseAndFormatUrls(t: ^testing.Test) {
+	let u = match Parse("HTTPS://alice:s3cr3t@Example.COM:8443/api/v1/items%20list?sort=asc&limit=10#results") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
+		}
+	}
+	t.Assert(u.IsAbs(), "URL should be absolute")
+	t.Equal(u.scheme, "https")
+	t.Assert(u.hasUser && u.hasPassword, "userinfo flags should be set")
+	t.Equal(u.username, "alice")
+	t.Equal(u.password, "s3cr3t")
+	t.Equal(u.host, "example.com")
+	t.Equal(u.port, "8443")
+	t.Equal(u.EffectivePort(), 8443)
+	t.Equal(u.HostPort(), "example.com:8443")
+	t.Equal(u.path, "/api/v1/items list")
+	t.Equal(u.rawQuery, "sort=asc&limit=10")
+	t.Equal(u.fragment, "results")
+	t.Equal(u.RequestUri(), "/api/v1/items%20list?sort=asc&limit=10")
+	t.Equal(u.ToString(), "https://alice:s3cr3t@example.com:8443/api/v1/items%20list?sort=asc&limit=10#results")
+
+	// IPv6 host + port
+	let v6 = match Parse("http://[2001:DB8::1]:9090/metrics") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
+		}
+	}
+	t.Equal(v6.host, "2001:db8::1")
+	t.Equal(v6.port, "9090")
+	t.Equal(v6.HostPort(), "[2001:db8::1]:9090")
+	t.Equal(v6.ToString(), "http://[2001:db8::1]:9090/metrics")
+
+	// Empty authority (`file:///etc/hosts`) & opaque (`mailto:...`)
+	let fileUrl = match Parse("file:///etc/hosts") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
+		}
+	}
+	t.Equal(fileUrl.scheme, "file")
+	t.Equal(fileUrl.host, "")
+	t.Equal(fileUrl.path, "/etc/hosts")
+	t.Equal(fileUrl.ToString(), "file:///etc/hosts")
+
+	let mailUrl = match Parse("mailto:hi@lin-lang.org") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
+		}
+	}
+	t.Equal(mailUrl.scheme, "mailto")
+	t.Equal(mailUrl.opaque, "hi@lin-lang.org")
+	t.Equal(mailUrl.ToString(), "mailto:hi@lin-lang.org")
+
+	// Reject malformed inputs & CRLF injection
+	if let .Ok(_) = Parse("http://example.com:99999/x") {
+		t.Fail("expected error on out-of-range port")
+	}
+	if let .Ok(_) = Parse("http://[::1/missing-bracket") {
+		t.Fail("expected error on unclosed IPv6 bracket")
+	}
+	if let .Ok(_) = Parse("http://example.com/a\r\nX-Injected: 1") {
+		t.Fail("expected error on control character")
+	}
+}
+
+@Test
+fun TestRfc3986ResolveAndJoinPath(t: ^testing.Test) {
+	let base = match Parse("http://a/b/c/d;p?q") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
+		}
+	}
+	let cases: List[struct(String, String)] = [.("g:h", "g:h"), .("g", "http://a/b/c/g"), .("./g", "http://a/b/c/g"), .("g/", "http://a/b/c/g/"), .("/g", "http://a/g"), .("//g", "http://g"), .("?y", "http://a/b/c/d;p?y"), .("g?y", "http://a/b/c/g?y"), .("#s", "http://a/b/c/d;p?q#s"), .("g#s", "http://a/b/c/g#s"), .("../g", "http://a/b/g"), .("../../g", "http://a/g"), .("../../../g", "http://a/g"), .("../../../../g", "http://a/g"), .("/./g", "http://a/g"), .("/../g", "http://a/g")]
+	for tc in cases {
+		let r = match Parse(tc.0) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e)
+				Url{}
+			}
+		}
+		t.Equal(base.Resolve(r).ToString(), tc.1)
+	}
+
+	let api = match Parse("https://api.example.com/v1/") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
+		}
+	}
+	var vals = Values.New()
+	vals.Set("active", "true")
+	let built = api.JoinPath(["users", "42", "repos"]).WithQuery(vals)
+	t.Equal(built.EffectivePort(), 443)
+	t.Equal(built.ToString(), "https://api.example.com/v1/users/42/repos?active=true")
+}
