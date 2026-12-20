@@ -132,6 +132,49 @@ fun TestParseAndFormatUrls(t: ^testing.Test) {
 	t.Equal(mailUrl.opaque, "hi@lin-lang.org")
 	t.Equal(mailUrl.ToString(), "mailto:hi@lin-lang.org")
 
+	// Scheme normalization covers lowercase, uppercase, mixed case, and empty schemes
+	let lowerScheme = match Parse("https://example.com/path") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
+		}
+	}
+	t.Equal(lowerScheme.scheme, "https")
+	t.Equal(lowerScheme.ToString(), "https://example.com/path")
+	t.Equal(lowerScheme.RequestUri(), "/path")
+
+	let mixedScheme = match Parse("HtTpS://example.com/path?q=1#frag") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
+		}
+	}
+	t.Equal(mixedScheme.scheme, "https")
+	t.Equal(mixedScheme.ToString(), "https://example.com/path?q=1#frag")
+	t.Equal(mixedScheme.RequestUri(), "/path?q=1")
+
+	let emptyScheme = match Parse("//example.com/path") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
+		}
+	}
+	t.Equal(emptyScheme.scheme, "")
+	t.Equal(emptyScheme.ToString(), "//example.com/path")
+	t.Equal(emptyScheme.RequestUri(), "/path")
+
+	var manualMixedScheme = Url{
+		scheme: "HtTp"
+		hasAuthority: true
+		host: "example.com"
+		path: "/x y"
+	}
+	t.Equal(manualMixedScheme.ToString(), "http://example.com/x%20y")
+	t.Equal(manualMixedScheme.RequestUri(), "/x%20y")
+
 	// Reject malformed inputs & CRLF injection
 	if let .Ok(_) = Parse("http://example.com:99999/x") {
 		t.Fail("expected error on out-of-range port")
@@ -303,6 +346,30 @@ fun BenchUrlQueryEscapeSafeFastPath(b: ^testing.Bench) {
 	let s = "already_safe-value.1234~"
 	b.SetBytes(s.Len())
 	b.Iter(() => { b.Keep(QueryEscape(s).Len()) })
+}
+
+@Bench
+fun BenchUrlParseLowercaseScheme(b: ^testing.Bench) {
+	let raw = "https://example.com/api/v1/items?limit=10"
+	b.SetBytes(raw.Len())
+	b.Iter(() => {
+		match Parse(raw) {
+			.Ok(u) => b.Keep(u.ToString().Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchUrlParseMixedScheme(b: ^testing.Bench) {
+	let raw = "HtTpS://example.com/api/v1/items?limit=10"
+	b.SetBytes(raw.Len())
+	b.Iter(() => {
+		match Parse(raw) {
+			.Ok(u) => b.Keep(u.ToString().Len())
+			.Err(_) => {}
+		}
+	})
 }
 
 @Bench

@@ -593,7 +593,8 @@ fun ExtractScheme(s: String) -> struct(String, String) ! String {
 		let b = s.ByteAt(i)
 		if b == b':' {
 			if i == 0 { return .Err("url: missing protocol scheme") }
-			return .Ok(.(s.Slice(0, i).ToLower(), s.Slice(i + 1, s.Len())))
+			let scheme = AsciiToLowerNeeded(s.Slice(0, i))
+			return .Ok(.(scheme, s.Slice(i + 1, s.Len())))
 		}
 		if i == 0 {
 			if !IsAlpha(b) { return .Ok(.("", s)) }
