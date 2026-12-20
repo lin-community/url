@@ -503,6 +503,58 @@ pub fun CleanPath(path: String) -> String {
 	sb.Build()
 }
 
+/// Escapes any unescaped/safe-violating byte in a raw path while preserving valid `%XX` triplets.
+fun SanitizeRawPath(raw: String) -> String {
+	let n = raw.Len()
+	var needsEscape = false
+	var i = 0
+	for i < n {
+		let b = raw.ByteAt(i)
+		if b == b'%' {
+			if i + 2 < n && HexVal(raw.ByteAt(i + 1)) >= 0 && HexVal(raw.ByteAt(i + 2)) >= 0 {
+				i += 3
+				continue
+			}
+			needsEscape = true
+			break
+		}
+		if !IsFullPathSafe(b) {
+			needsEscape = true
+			break
+		}
+		i += 1
+	}
+	if !needsEscape { return raw }
+	let sb = StringBuilder.New()
+	i = 0
+	for i < n {
+		let b = raw.ByteAt(i)
+		if b == b'%' && i + 2 < n && HexVal(raw.ByteAt(i + 1)) >= 0 && HexVal(raw.ByteAt(i + 2)) >= 0 {
+			sb.AppendByte(b)
+			sb.AppendByte(raw.ByteAt(i + 1))
+			sb.AppendByte(raw.ByteAt(i + 2))
+			i += 3
+		} else if IsFullPathSafe(b) {
+			sb.AppendByte(b)
+			i += 1
+		} else {
+			AppendPctHex(sb, b)
+			i += 1
+		}
+	}
+	sb.Build()
+}
+
+/// Returns `true` when `rawPath` still decodes to the current `path` value.
+fun RawPathMatchesPath(rawPath: String, path: String) -> Bool {
+	if rawPath == "" { return false }
+	if rawPath == path { return true }
+	match PathUnescape(rawPath) {
+		.Ok(decoded) => decoded == path
+		.Err(_) => false
+	}
+}
+
 /// Parsed RFC 3986 URL / URI reference.
 pub struct Url {
 	pub scheme: String = ""
@@ -660,7 +712,7 @@ pub fun Parse(raw: String) -> Url ! String {
 			host: host
 			port: port
 			path: decodedPath
-			rawPath: rawPath
+			rawPath: SanitizeRawPath(rawPath)
 			rawQuery: rawQuery
 			fragment: fragment
 		})
@@ -679,7 +731,7 @@ pub fun Parse(raw: String) -> Url ! String {
 	.Ok(Url{
 		scheme: scheme
 		path: decodedPath
-		rawPath: rest
+		rawPath: SanitizeRawPath(rest)
 		rawQuery: rawQuery
 		fragment: fragment
 	})
@@ -750,7 +802,7 @@ def Url {
 			}
 			return res
 		}
-		var ep = if self.rawPath != "" { self.rawPath } else { EscapeFullPath(self.path, true) }
+		var ep = if self.rawPath != "" && RawPathMatchesPath(self.rawPath, self.path) { SanitizeRawPath(self.rawPath) } else { EscapeFullPath(self.path, true) }
 		if ep == "" {
 			ep = "/"
 		}
@@ -772,10 +824,8 @@ def Url {
 		for seg in segments {
 			if seg == "" { continue }
 			let segStartsSlash = seg.StartsWith("/")
-			if sb.Len() > 0 && !endsWithSlash {
-				if !segStartsSlash {
-					sb.AppendByte(b'/')
-				}
+			if !segStartsSlash && (sb.Len() == 0 || !endsWithSlash) {
+				sb.AppendByte(b'/')
 			} else if endsWithSlash && segStartsSlash {
 				sb.Append(seg.Slice(1, seg.Len()))
 				endsWithSlash = seg.EndsWith("/")
@@ -881,8 +931,8 @@ def Url {
 					sb.Append(self.port)
 				}
 			}
-			if self.rawPath != "" {
-				var rp = self.rawPath
+			if self.rawPath != "" && RawPathMatchesPath(self.rawPath, self.path) {
+				var rp = SanitizeRawPath(self.rawPath)
 				if hasAuth && rp != "" && !rp.StartsWith("/") {
 					rp = "/" + rp
 				}

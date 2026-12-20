@@ -54,7 +54,6 @@ fun TestQueryAndFormValues(t: ^testing.Test) {
 	t.Equal(q.Encode(), "empty=&page=2&q=hello+world&tag=lin&tag=web+wasm")
 
 	var form = match ParseForm("user=alice%40example.com&role=admin") {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e)
@@ -122,7 +121,6 @@ fun TestParseAndFormatUrls(t: ^testing.Test) {
 	t.Equal(fileUrl.ToString(), "file:///etc/hosts")
 
 	let mailUrl = match Parse("mailto:hi@lin-lang.org") {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e)
@@ -168,7 +166,6 @@ fun TestRfc3986ResolveAndJoinPath(t: ^testing.Test) {
 	}
 
 	let api = match Parse("https://api.example.com/v1/") {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e)
@@ -225,6 +222,73 @@ fun TestFastPathCleanPathAndRawPath(t: ^testing.Test) {
 	// JoinPath clears rawPath so newly built path is re-encoded consistently
 	let joined = u.JoinPath(["e", "f"]).ToString()
 	t.Equal(joined, "https://example.com/a/b/c%20d/e/f?x=1")
+}
+
+@Test
+fun TestRawPathEscapingConsistencyAndJoinPathEmptyBase(t: ^testing.Test) {
+	// Literal spaces in parsed paths are escaped for emission while decoded path stays unescaped.
+	let spaceUrl = match Parse("https://x/a b/c d?q=1") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
+		}
+	}
+	t.Equal(spaceUrl.path, "/a b/c d")
+	t.Equal(spaceUrl.rawPath, "/a%20b/c%20d")
+	t.Equal(spaceUrl.RequestUri(), "/a%20b/c%20d?q=1")
+	t.Equal(spaceUrl.ToString(), "https://x/a%20b/c%20d?q=1")
+
+	// Existing %2F semantics remain preserved (no double-encoding of valid escapes).
+	let slashUrl = match Parse("https://x/a%2Fb?q=1") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
+		}
+	}
+	t.Equal(slashUrl.path, "/a/b")
+	t.Equal(slashUrl.rawPath, "/a%2Fb")
+	t.Equal(slashUrl.RequestUri(), "/a%2Fb?q=1")
+	t.Equal(slashUrl.ToString(), "https://x/a%2Fb?q=1")
+
+	// Relative path with literal space is normalized as well.
+	let relUrl = match Parse("a b/c%2Fd") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
+		}
+	}
+	t.Equal(relUrl.path, "a b/c/d")
+	t.Equal(relUrl.rawPath, "a%20b/c%2Fd")
+	t.Equal(relUrl.ToString(), "a%20b/c%2Fd")
+
+	// Mutating the public `path` field invalidates stale rawPath in formatters.
+	var mutated = slashUrl
+	mutated.path = "/x y"
+	t.Equal(mutated.RequestUri(), "/x%20y?q=1")
+	t.Equal(mutated.ToString(), "https://x/x%20y?q=1")
+
+	// Manually supplied unsafe rawPath bytes are sanitized rather than emitted raw.
+	var manual = Url{
+		scheme: "https"
+		hasAuthority: true
+		host: "x"
+		path: "/a b"
+		rawPath: "/a b"
+	}
+	t.Equal(manual.RequestUri(), "/a%20b")
+	t.Equal(manual.ToString(), "https://x/a%20b")
+
+	// Empty-base schemeless JoinPath restores the leading slash (regression).
+	let empty = Url{}
+	let joined = empty.JoinPath(["users", "42"])
+	t.Equal(joined.path, "/users/42")
+	t.Equal(joined.ToString(), "/users/42")
+	t.Equal(joined.RequestUri(), "/users/42")
+	t.Equal(empty.JoinPath(["/api", "v1"]).ToString(), "/api/v1")
+	t.Equal(empty.JoinPath(["users/"]).ToString(), "/users/")
 }
 
 @Bench
