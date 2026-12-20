@@ -54,12 +54,14 @@ fun TestQueryAndFormValues(t: ^testing.Test) {
 	t.Equal(q.Encode(), "empty=&page=2&q=hello+world&tag=lin&tag=web+wasm")
 
 	var form = match ParseForm("user=alice%40example.com&role=admin") {
+
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e)
 			Values.New()
 		}
 	}
+
 	t.Equal(form.Get("user"), "alice@example.com")
 	form.Set("role", "owner")
 	form.Add("scope", "read")
@@ -120,12 +122,14 @@ fun TestParseAndFormatUrls(t: ^testing.Test) {
 	t.Equal(fileUrl.ToString(), "file:///etc/hosts")
 
 	let mailUrl = match Parse("mailto:hi@lin-lang.org") {
+
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e)
 			Url{}
 		}
 	}
+
 	t.Equal(mailUrl.scheme, "mailto")
 	t.Equal(mailUrl.opaque, "hi@lin-lang.org")
 	t.Equal(mailUrl.ToString(), "mailto:hi@lin-lang.org")
@@ -164,15 +168,87 @@ fun TestRfc3986ResolveAndJoinPath(t: ^testing.Test) {
 	}
 
 	let api = match Parse("https://api.example.com/v1/") {
+
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e)
 			Url{}
 		}
 	}
+
 	var vals = Values.New()
 	vals.Set("active", "true")
 	let built = api.JoinPath(["users", "42", "repos"]).WithQuery(vals)
 	t.Equal(built.EffectivePort(), 443)
 	t.Equal(built.ToString(), "https://api.example.com/v1/users/42/repos?active=true")
+}
+
+@Test
+fun TestFastPathCleanPathAndRawPath(t: ^testing.Test) {
+	// URL-1: safe strings need no escaping and preserve content exactly
+	t.Equal(QueryEscape("AZaz09-._~"), "AZaz09-._~")
+	t.Equal(PathEscape("segment-safe-._~!$&'()*+,;=@"), "segment-safe-._~!$&'()*+,;=@")
+	let qu = match QueryUnescape("plain-value") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Equal(qu, "plain-value")
+
+	// URL-2: single-pass CleanPath edge cases
+	t.Equal(CleanPath(""), "")
+	t.Equal(CleanPath("/a/b/c/./../../g"), "/a/g")
+	t.Equal(CleanPath("mid/content=5/../6"), "mid/6")
+	t.Equal(CleanPath("/a/."), "/a/")
+	t.Equal(CleanPath("/a/.."), "/")
+	t.Equal(CleanPath("/.."), "/")
+	t.Equal(CleanPath("/../g"), "/g")
+	t.Equal(CleanPath("./../g"), "g")
+	t.Equal(CleanPath("/a/b/"), "/a/b/")
+	t.Equal(CleanPath("/a//b"), "/a//b")
+
+	// URL-3: rawPath preserves %2F semantics while decoded path remains unescaped
+	let u = match Parse("https://example.com/a%2Fb/c%20d?x=1") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
+		}
+	}
+	t.Equal(u.path, "/a/b/c d")
+	t.Equal(u.rawPath, "/a%2Fb/c%20d")
+	t.Equal(u.RequestUri(), "/a%2Fb/c%20d?x=1")
+	t.Equal(u.ToString(), "https://example.com/a%2Fb/c%20d?x=1")
+
+	// JoinPath clears rawPath so newly built path is re-encoded consistently
+	let joined = u.JoinPath(["e", "f"]).ToString()
+	t.Equal(joined, "https://example.com/a/b/c%20d/e/f?x=1")
+}
+
+@Bench
+fun BenchUrlCleanPath(b: ^testing.Bench) {
+	let path = "/api/v1/users/../orders/./2026/items/../../summary/"
+	b.SetBytes(path.Len())
+	b.Iter(() => { b.Keep(CleanPath(path).Len()) })
+}
+
+@Bench
+fun BenchUrlQueryEscapeSafeFastPath(b: ^testing.Bench) {
+	let s = "already_safe-value.1234~"
+	b.SetBytes(s.Len())
+	b.Iter(() => { b.Keep(QueryEscape(s).Len()) })
+}
+
+@Bench
+fun BenchUrlParseAndFormat(b: ^testing.Bench) {
+	let raw = "https://alice:s3cr3t@example.com:8443/api/v1/items%20list?sort=asc&limit=10#results"
+	b.SetBytes(raw.Len())
+	b.Iter(() => {
+		match Parse(raw) {
+			.Ok(u) => b.Keep(u.ToString().Len())
+			.Err(_) => {}
+		}
+	})
 }
