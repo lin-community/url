@@ -572,6 +572,30 @@ pub struct Url {
 	pub fragment: String = ""
 }
 
+fun ValidateHost(host: String, isIpv6: Bool) -> Unit ! String {
+	var i = 0
+	for i < host.Len() {
+		let b = host.ByteAt(i)
+		if b < 0x20 as U8 || b == 0x7F as U8 || b == b' ' || b == b'/' || b == b'\\' || b == b'?' || b == b'#' || b == b'@' || b == b'"' || b == b'<' || b == b'>' || b == b'[' || b == b']' || !isIpv6 && b == b':' {
+			return .Err("url: invalid character in host")
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun ValidateUserinfo(userinfo: String) -> Unit ! String {
+	var i = 0
+	for i < userinfo.Len() {
+		let b = userinfo.ByteAt(i)
+		if b < 0x20 as U8 || b == 0x7F as U8 || b == b' ' || b == b'/' || b == b'\\' {
+			return .Err("url: invalid character in userinfo")
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
 fun ValidatePort(port: String) -> I64 ! String {
 	if port.Len() == 0 { return .Ok(0) }
 	var acc: I64 = 0
@@ -636,6 +660,9 @@ pub fun Parse(raw: String) -> Url ! String {
 	let qIdx = IndexOfByte(rest, b'?')
 	if qIdx >= 0 {
 		rawQuery = rest.Slice(qIdx + 1, rest.Len())
+		if IndexOfByte(rawQuery, b' ') >= 0 {
+			return .Err("url: invalid space in query")
+		}
 		rest = rest.Slice(0, qIdx)
 	}
 
@@ -643,6 +670,9 @@ pub fun Parse(raw: String) -> Url ! String {
 		let afterSlashes = rest.Slice(2, rest.Len())
 		let slashIdx = IndexOfByte(afterSlashes, b'/')
 		let authority = if slashIdx >= 0 { afterSlashes.Slice(0, slashIdx) } else { afterSlashes }
+		if IndexOfByte(authority, b' ') >= 0 {
+			return .Err("url: invalid space in authority")
+		}
 		let rawPath = if slashIdx >= 0 { afterSlashes.Slice(slashIdx, afterSlashes.Len()) } else { "" }
 
 		var hasUser = false
@@ -661,8 +691,11 @@ pub fun Parse(raw: String) -> Url ! String {
 				hasPassword = true
 				username = try PathUnescape(userinfo.Slice(0, colonIdx))
 				password = try PathUnescape(userinfo.Slice(colonIdx + 1, userinfo.Len()))
+				_ = try ValidateUserinfo(username)
+				_ = try ValidateUserinfo(password)
 			} else {
 				username = try PathUnescape(userinfo)
+				_ = try ValidateUserinfo(username)
 			}
 		}
 
@@ -676,6 +709,7 @@ pub fun Parse(raw: String) -> Url ! String {
 				return .Err("url: invalid IPv6 host literal")
 			}
 			host = (try PathUnescape(inner)).ToLower()
+			_ = try ValidateHost(host, true)
 			let tail = hostport.Slice(closeIdx + 1, hostport.Len())
 			if tail.Len() > 0 {
 				if !tail.StartsWith(":") {
@@ -695,10 +729,12 @@ pub fun Parse(raw: String) -> Url ! String {
 					return .Err("url: IPv6 host must be enclosed in '[' and ']'")
 				}
 				host = (try PathUnescape(hostport.Slice(0, firstColon))).ToLower()
+				_ = try ValidateHost(host, false)
 				port = hostport.Slice(firstColon + 1, hostport.Len())
 				_ = try ValidatePort(port)
 			} else {
 				host = (try PathUnescape(hostport)).ToLower()
+				_ = try ValidateHost(host, false)
 			}
 		}
 
@@ -720,6 +756,9 @@ pub fun Parse(raw: String) -> Url ! String {
 	}
 
 	if scheme != "" && rest != "" && !rest.StartsWith("/") {
+		if IndexOfByte(rest, b' ') >= 0 {
+			return .Err("url: invalid space in opaque URL")
+		}
 		return .Ok(Url{
 			scheme: scheme
 			opaque: rest

@@ -188,6 +188,16 @@ fun TestParseAndFormatUrls(t: ^testing.Test) {
 }
 
 @Test
+fun TestRejectHostAndSpaceInjection(t: ^testing.Test) {
+	let badUrls: List[String] = ["http://example.com%0d%0aX-Inj:1/", "http://example.com%0d%0aX-Inj:1/?a=1 HTTP/1.1", "http://example.com%20evil/", "http://example.com%2f@evil/", "http://example.com%2f%40evil/", "http://example.com%5cevil/", "http://example.com%3fevil/", "http://example.com%23evil/", "http://example.com%22evil/", "http://example.com%3cevil/", "http://example.com%3eevil/", "http://example.com%3a8080/", "http://example.com%00evil/", "http://example.com%7fevil/", "http://[::1%0d%0aX-Inj:1]/", "http://[::1%20evil]/", "http://[::1%2f]/", "http://example.com evil/", "http://user name@example.com/", "http://user%0d%0a@example.com/", "http://example.com/?a=1 HTTP/1.1", "http://example.com/\nX-Inj: 1", "mailto:hi@example.com HTTP/1.1"]
+	for raw in badUrls {
+		if let .Ok(_) = Parse(raw) {
+			t.Fail("expected Parse error for: " + raw)
+		}
+	}
+}
+
+@Test
 fun TestRfc3986ResolveAndJoinPath(t: ^testing.Test) {
 	let base = match Parse("http://a/b/c/d;p?q") {
 		.Ok(v) => v
