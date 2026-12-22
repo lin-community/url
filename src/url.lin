@@ -88,7 +88,7 @@ fun AsciiToLowerNeeded(s: String) -> String {
 	var i = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		if b >= b'A' && b <= b'Z' { return s.ToLower() }
+		if b >= b'A' && b <= b'Z' { return s.ToAsciiLower() }
 		i += 1
 	}
 	s
@@ -708,7 +708,7 @@ pub fun Parse(raw: String) -> Url ! String {
 			if inner.Len() == 0 || IndexOfByte(inner, b':') < 0 {
 				return .Err("url: invalid IPv6 host literal")
 			}
-			host = (try PathUnescape(inner)).ToLower()
+			host = (try PathUnescape(inner)).ToAsciiLower()
 			_ = try ValidateHost(host, true)
 			let tail = hostport.Slice(closeIdx + 1, hostport.Len())
 			if tail.Len() > 0 {
@@ -728,12 +728,12 @@ pub fun Parse(raw: String) -> Url ! String {
 				if firstColon != lastColon {
 					return .Err("url: IPv6 host must be enclosed in '[' and ']'")
 				}
-				host = (try PathUnescape(hostport.Slice(0, firstColon))).ToLower()
+				host = (try PathUnescape(hostport.Slice(0, firstColon))).ToAsciiLower()
 				_ = try ValidateHost(host, false)
 				port = hostport.Slice(firstColon + 1, hostport.Len())
 				_ = try ValidatePort(port)
 			} else {
-				host = (try PathUnescape(hostport)).ToLower()
+				host = (try PathUnescape(hostport)).ToAsciiLower()
 				_ = try ValidateHost(host, false)
 			}
 		}
