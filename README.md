@@ -13,7 +13,7 @@ Pure-Lin RFC 3986 URL, query string, percent-encoding, and `application/x-www-fo
 
 ```toml
 [dependencies]
-"lin-community/url" = "0.1.3"
+"lin-community/url" = "0.1.5"
 ```
 
 ```bash
