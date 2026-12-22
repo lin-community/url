@@ -1,0 +1,103 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchUrlCleanPath(b: ^testing.Bench) {
+	let path = "/api/v1/users/../orders/./2026/items/../../summary/"
+	b.SetBytes(path.Len())
+	b.Iter(() => { b.Keep(CleanPath(path).Len()) })
+}
+
+@Bench
+fun BenchUrlQueryEscapeSafeFastPath(b: ^testing.Bench) {
+	let s = "already_safe-value.1234~"
+	b.SetBytes(s.Len())
+	b.Iter(() => { b.Keep(QueryEscape(s).Len()) })
+}
+
+@Bench
+fun BenchUrlParseLowercaseScheme(b: ^testing.Bench) {
+	let raw = "https://example.com/api/v1/items?limit=10"
+	b.SetBytes(raw.Len())
+	b.Iter(() => {
+		match Parse(raw) {
+			.Ok(u) => b.Keep(u.ToString().Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchUrlParseMixedScheme(b: ^testing.Bench) {
+	let raw = "HtTpS://example.com/api/v1/items?limit=10"
+	b.SetBytes(raw.Len())
+	b.Iter(() => {
+		match Parse(raw) {
+			.Ok(u) => b.Keep(u.ToString().Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchUrlParseAndFormat(b: ^testing.Bench) {
+	let raw = "https://alice:s3cr3t@example.com:8443/api/v1/items%20list?sort=asc&limit=10#results"
+	b.SetBytes(raw.Len())
+	b.Iter(() => {
+		match Parse(raw) {
+			.Ok(u) => b.Keep(u.ToString().Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchUrlParseIPv6AndFormat(b: ^testing.Bench) {
+	let raw = "http://[2001:DB8::A]:8080/a?b=1"
+	b.SetBytes(raw.Len())
+	b.Iter(() => {
+		match Parse(raw) {
+			.Ok(u) => b.Keep(u.ToString().Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchUrlNormalize(b: ^testing.Bench) {
+	let raw = "HTTP://Example.COM:8080/a%20b/../c?x=1#Frag"
+	b.SetBytes(raw.Len())
+	b.Iter(() => {
+		match Parse(raw) {
+			.Ok(u) => b.Keep(u.ToString().Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchUrlJoinPath(b: ^testing.Bench) {
+	let base = match Parse("https://api.example.com/v1/") {
+		.Ok(u) => u
+		.Err(_) => Url{}
+	}
+	let segments: List[String] = ["users", "42", "repos", "lin-community"]
+	b.SetBytes(64)
+	b.Iter(() => {
+		let joined = base.JoinPath(segments)
+		b.Keep(joined.path.Len())
+	})
+}
+
+@Bench
+fun BenchUrlQueryParseAndEncode(b: ^testing.Bench) {
+	let raw = "?tag=lin&page=2&tag=web+wasm&q=hello+world"
+	b.SetBytes(raw.Len())
+	b.Iter(() => {
+		match ParseQuery(raw) {
+			.Ok(v) => b.Keep(v.Encode().Len())
+			.Err(_) => {}
+		}
+	})
+}

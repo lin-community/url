@@ -4,16 +4,16 @@ Pure-Lin RFC 3986 URL, query string, percent-encoding, and `application/x-www-fo
 
 ## Features
 
-- **RFC 3986 URL parsing & serialization**: schemes, `username:password@` userinfo, IPv4/domain/IPv6 (`[::1]:8080`) authorities, ports, paths, queries, fragments, opaque URIs (`mailto:`), and control-character injection checks.
+- **RFC 3986 URL parsing & serialization**: schemes, `username:password@` userinfo, IPv4/domain/IPv6 (`[::1]:8080`) authorities, strict numeric ports (whitespace ports such as `: 80` are rejected), paths, queries, fragments, opaque URIs (`mailto:`), and control-character/CRLF injection checks.
 - **Query & Form (`Values`)**: multi-value `ParseQuery` and `ParseForm` (`application/x-www-form-urlencoded`) with deterministic key-sorted `Encode()`.
-- **Percent-encoding**: `QueryEscape` / `QueryUnescape` (`+` as space) and `PathEscape` / `PathUnescape`.
+- **Percent-encoding**: `QueryEscape` / `QueryUnescape` (`+` as space) and `PathEscape` / `PathUnescape`; query/form codecs delegate to `std.encoding` over `Slice[U8]` with allocation-free safe fast paths, and hot parsing/formatting paths use native `s[a..b]` slices plus `WithCapacity` preallocation.
 - **Path & Reference resolution**: RFC 3986 §5.2 `Resolve`, §5.2.4 `CleanPath`, `JoinPath`, and `RequestUri` for `std.http`.
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/url" = "0.1.0"
+"lin-community/url" = "0.1.3"
 ```
 
 ```bash

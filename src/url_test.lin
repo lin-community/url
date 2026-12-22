@@ -344,52 +344,155 @@ fun TestRawPathEscapingConsistencyAndJoinPathEmptyBase(t: ^testing.Test) {
 	t.Equal(empty.JoinPath(["users/"]).ToString(), "/users/")
 }
 
-@Bench
-fun BenchUrlCleanPath(b: ^testing.Bench) {
-	let path = "/api/v1/users/../orders/./2026/items/../../summary/"
-	b.SetBytes(path.Len())
-	b.Iter(() => { b.Keep(CleanPath(path).Len()) })
-}
-
-@Bench
-fun BenchUrlQueryEscapeSafeFastPath(b: ^testing.Bench) {
-	let s = "already_safe-value.1234~"
-	b.SetBytes(s.Len())
-	b.Iter(() => { b.Keep(QueryEscape(s).Len()) })
-}
-
-@Bench
-fun BenchUrlParseLowercaseScheme(b: ^testing.Bench) {
-	let raw = "https://example.com/api/v1/items?limit=10"
-	b.SetBytes(raw.Len())
-	b.Iter(() => {
-		match Parse(raw) {
-			.Ok(u) => b.Keep(u.ToString().Len())
-			.Err(_) => {}
+@Test
+fun TestRejectWhitespacePortStrict(t: ^testing.Test) {
+	let badPorts: List[String] = ["http://example.com: 80", "http://example.com:80 ", "http://example.com: 80/x", "http://example.com:\t80", "http://example.com:8 0", "http://[::1]: 8080/a?b=1", "http://[::1]:8080 /a"]
+	for raw in badPorts {
+		if let .Ok(_) = Parse(raw) {
+			t.Fail("expected strict port rejection for: " + raw)
 		}
-	})
+	}
 }
 
-@Bench
-fun BenchUrlParseMixedScheme(b: ^testing.Bench) {
-	let raw = "HtTpS://example.com/api/v1/items?limit=10"
-	b.SetBytes(raw.Len())
-	b.Iter(() => {
-		match Parse(raw) {
-			.Ok(u) => b.Keep(u.ToString().Len())
-			.Err(_) => {}
+@Test
+fun TestIPv6LiteralParseAndNormalization(t: ^testing.Test) {
+	let raw = "http://[::1]:8080/a?b=1"
+	let u = match Parse(raw) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
 		}
-	})
+	}
+	t.Equal(u.scheme, "http")
+	t.Assert(u.hasAuthority, "IPv6 URL should have authority")
+	t.Equal(u.host, "::1")
+	t.Equal(u.port, "8080")
+	t.Equal(u.path, "/a")
+	t.Equal(u.rawPath, "/a")
+	t.Equal(u.rawQuery, "b=1")
+	t.Equal(u.EffectivePort(), 8080)
+	t.Equal(u.HostPort(), "[::1]:8080")
+	t.Equal(u.RequestUri(), "/a?b=1")
+	t.Equal(u.ToString(), raw)
+
+	let normalized = match Parse("HTTP://[2001:DB8::A]:8080/a?b=1") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
+		}
+	}
+	t.Equal(normalized.scheme, "http")
+	t.Equal(normalized.host, "2001:db8::a")
+	t.Equal(normalized.port, "8080")
+	t.Equal(normalized.ToString(), "http://[2001:db8::a]:8080/a?b=1")
+	t.Equal(normalized.RequestUri(), "/a?b=1")
 }
 
-@Bench
-fun BenchUrlParseAndFormat(b: ^testing.Bench) {
-	let raw = "https://alice:s3cr3t@example.com:8443/api/v1/items%20list?sort=asc&limit=10#results"
-	b.SetBytes(raw.Len())
-	b.Iter(() => {
-		match Parse(raw) {
-			.Ok(u) => b.Keep(u.ToString().Len())
-			.Err(_) => {}
+@Test
+fun TestRejectIllegalSchemeAndCrlfInjection(t: ^testing.Test) {
+	let badUrls: List[String] = [":example.com", "://example.com/path", "1http://example.com/path", "h_ttp://example.com/path", "ht tp://example.com/path", "http://example.com/path\r\nX-Injected: 1", "http://example.com/?q=1\r\nX-Injected: 1", "http://example.com/\tpath", "http://example.com:80\t/x"]
+	for raw in badUrls {
+		if let .Ok(_) = Parse(raw) {
+			t.Fail("expected strict scheme/CRLF rejection for: " + raw)
 		}
-	})
+	}
+	let plus = match Parse("git+ssh://user@example.com/repo") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
+		}
+	}
+	t.Equal(plus.scheme, "git+ssh")
+	t.Equal(plus.host, "example.com")
+	t.Equal(plus.path, "/repo")
+	t.Equal(plus.ToString(), "git+ssh://user@example.com/repo")
+}
+
+@Test
+fun TestEmptyBoundariesAndRelativeColonRules(t: ^testing.Test) {
+	let empty = match Parse("") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
+		}
+	}
+	t.Equal(empty.scheme, "")
+	t.Equal(empty.host, "")
+	t.Equal(empty.path, "")
+	t.Equal(empty.ToString(), "")
+	t.Equal(empty.RequestUri(), "/")
+
+	let star = match Parse("*") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
+		}
+	}
+	t.Equal(star.path, "*")
+	t.Equal(star.ToString(), "*")
+
+	let rel = match Parse("dir/file:name.txt") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
+		}
+	}
+	t.Equal(rel.scheme, "")
+	t.Equal(rel.path, "dir/file:name.txt")
+	t.Equal(rel.ToString(), "dir/file:name.txt")
+
+	let q = match Parse("?q=lin+lang") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Url{}
+		}
+	}
+	t.Equal(q.path, "")
+	t.Equal(q.rawQuery, "q=lin+lang")
+	t.Equal(q.ToString(), "?q=lin+lang")
+
+	t.Equal(QueryEscape(""), "")
+	t.Equal(PathEscape(""), "")
+	t.Equal(CleanPath(""), "")
+	let qu = match QueryUnescape("") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Equal(qu, "")
+	let pu = match PathUnescape("") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Equal(pu, "")
+	let emptyQ = match ParseQuery("") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Values.New()
+		}
+	}
+	t.Equal(emptyQ.Len(), 0)
+	t.Equal(emptyQ.Encode(), "")
+	let emptyF = match ParseForm("") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Values.New()
+		}
+	}
+	t.Equal(emptyF.Len(), 0)
+	t.Equal(emptyF.Encode(), "")
 }

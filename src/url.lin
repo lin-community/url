@@ -1,6 +1,9 @@
 //! Pure-Lin RFC 3986 URL, query string, percent-encoding, and `application/x-www-form-urlencoded` parser and builder.
 
+import std.encoding
 import std.strings
+
+const HEX_UPPER: String = "0123456789ABCDEF"
 
 fun HexVal(b: U8) -> I64 {
 	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
@@ -10,11 +13,10 @@ fun HexVal(b: U8) -> I64 {
 }
 
 fun AppendPctHex(sb: StringBuilder, b: U8) {
-	let hex = "0123456789ABCDEF"
 	let v = b as I64
 	sb.AppendByte(b'%')
-	sb.AppendByte(hex.ByteAt(v >> 4 & 15))
-	sb.AppendByte(hex.ByteAt(v & 15))
+	sb.AppendByte(HEX_UPPER.ByteAt(v >> 4 & 15))
+	sb.AppendByte(HEX_UPPER.ByteAt(v & 15))
 }
 
 fun IsAlpha(b: U8) -> Bool {
@@ -67,6 +69,18 @@ fun LastIndexOfByte(s: String, target: U8) -> I64 {
 	-1
 }
 
+fun CountByte(s: String, target: U8) -> I64 {
+	var count: I64 = 0
+	var i = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == target {
+			count += 1
+		}
+		i += 1
+	}
+	count
+}
+
 fun StartsWithAt(s: String, pos: I64, prefix: String) -> Bool {
 	let plen = prefix.Len()
 	if pos < 0 || pos + plen > s.Len() { return false }
@@ -88,7 +102,7 @@ fun AsciiToLowerNeeded(s: String) -> String {
 	var i = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		if b >= b'A' && b <= b'Z' { return s.ToLower() }
+		if b >= b'A' && b <= b'Z' { return s.ToAsciiLower() }
 		i += 1
 	}
 	s
@@ -97,23 +111,17 @@ fun AsciiToLowerNeeded(s: String) -> String {
 /// Escapes `s` using `isSafe`, returning the original string without allocation when all bytes are safe.
 fun EscapeBy(s: String, isSafe: (U8) -> Bool) -> String {
 	let n = s.Len()
-	var firstBad: I64 = -1
+	var badCount: I64 = 0
 	var i = 0
 	for i < n {
 		if !isSafe(s.ByteAt(i)) {
-			firstBad = i
-			break
+			badCount += 1
 		}
 		i += 1
 	}
-	if firstBad < 0 { return s }
-	let sb = StringBuilder.New()
-	var j = 0
-	for j < firstBad {
-		sb.AppendByte(s.ByteAt(j))
-		j += 1
-	}
-	i = firstBad
+	if badCount == 0 { return s }
+	let sb = StringBuilder.WithCapacity(n + badCount * 2)
+	i = 0
 	for i < n {
 		let b = s.ByteAt(i)
 		if isSafe(b) {
@@ -126,28 +134,10 @@ fun EscapeBy(s: String, isSafe: (U8) -> Bool) -> String {
 	sb.Build()
 }
 
-/// Escapes `s` for safe inclusion in a URL query parameter or `application/x-www-form-urlencoded` payload (`' '` becomes `'+'`).
-pub fun QueryEscape(s: String) -> String {
-	let n = s.Len()
-	var firstBad: I64 = -1
+/// Appends `s` directly to `sb` using query/form percent-encoding without an intermediate escaped string.
+fun AppendQueryEscape(sb: StringBuilder, s: String) {
 	var i = 0
-	for i < n {
-		let b = s.ByteAt(i)
-		if b == b' ' || !IsUnreserved(b) {
-			firstBad = i
-			break
-		}
-		i += 1
-	}
-	if firstBad < 0 { return s }
-	let sb = StringBuilder.New()
-	var j = 0
-	for j < firstBad {
-		sb.AppendByte(s.ByteAt(j))
-		j += 1
-	}
-	i = firstBad
-	for i < n {
+	for i < s.Len() {
 		let b = s.ByteAt(i)
 		if b == b' ' {
 			sb.AppendByte(b'+')
@@ -158,46 +148,36 @@ pub fun QueryEscape(s: String) -> String {
 		}
 		i += 1
 	}
-	sb.Build()
+}
+
+/// Escapes `s` for safe inclusion in a URL query parameter or `application/x-www-form-urlencoded` payload (`' '` becomes `'+'`).
+pub fun QueryEscape(s: String) -> String {
+	let n = s.Len()
+	var i = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b == b' ' || !IsUnreserved(b) { return encoding.FormUrlEncode(s.Bytes()) }
+		i += 1
+	}
+	s
 }
 
 fun UnescapeInternal(s: String, plusAsSpace: Bool) -> String ! String {
 	let n = s.Len()
 	// Fast path: return original string when no escape sequence or '+'->space conversion is needed.
-	var needsWork = false
 	var scan = 0
 	for scan < n {
 		let b = s.ByteAt(scan)
-		if b == b'%' || plusAsSpace && b == b'+' {
-			needsWork = true
-			break
-		}
+		if b == b'%' || plusAsSpace && b == b'+' { break }
 		scan += 1
 	}
-	if !needsWork { return .Ok(s) }
+	if scan == n { return .Ok(s) }
 
-	let sb = StringBuilder.New()
-	var i = 0
-	for i < n {
-		let b = s.ByteAt(i)
-		if b == b'%' {
-			if i + 2 >= n { return .Err("url: incomplete percent-encoding") }
-			let hi = HexVal(s.ByteAt(i + 1))
-			let lo = HexVal(s.ByteAt(i + 2))
-			if hi < 0 || lo < 0 {
-				return .Err("url: invalid hex digit in percent-encoding")
-			}
-			sb.AppendByte((hi << 4 | lo) as U8)
-			i += 3
-		} else if b == b'+' && plusAsSpace {
-			sb.AppendByte(b' ')
-			i += 1
-		} else {
-			sb.AppendByte(b)
-			i += 1
-		}
+	let res = if plusAsSpace { encoding.FormUrlDecode(s) } else { encoding.UrlDecode(s) }
+	match res {
+		.Ok(decoded) => .Ok(String.FromBytes(decoded.AsSlice()))
+		.Err(e) => .Err(e.ToString())
 	}
-	.Ok(sb.Build())
 }
 
 /// Unescapes a query or form-encoded string (`'+'` becomes `' '` and `%XX` becomes the corresponding byte).
@@ -217,25 +197,21 @@ pub fun PathUnescape(s: String) -> String ! String {
 
 fun EscapeFullPath(p: String, allowLeadingColon: Bool) -> String {
 	let n = p.Len()
-	var firstBad: I64 = -1
+	var badCount: I64 = 0
 	var seenSlash = false
 	var i = 0
 	for i < n {
 		let b = p.ByteAt(i)
 		if b == b'/' {
 			seenSlash = true
-		} else if b == b':' && !allowLeadingColon && !seenSlash {
-			firstBad = i
-			break
-		} else if !IsFullPathSafe(b) {
-			firstBad = i
-			break
+		} else if b == b':' && !allowLeadingColon && !seenSlash || !IsFullPathSafe(b) {
+			badCount += 1
 		}
 		i += 1
 	}
-	if firstBad < 0 { return p }
+	if badCount == 0 { return p }
 
-	let sb = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(n + badCount * 2)
 	seenSlash = false
 	i = 0
 	for i < n {
@@ -264,26 +240,29 @@ fun EscapeFragment(s: String) -> String {
 }
 
 fun EscapeHost(host: String) -> String {
+	let n = host.Len()
 	let isV6 = IndexOfByte(host, b':') >= 0
-	if !isV6 {
-		var firstBad: I64 = -1
-		var scan = 0
-		for scan < host.Len() {
-			let b = host.ByteAt(scan)
-			if !(IsUnreserved(b) || IsSubDelim(b)) {
-				firstBad = scan
-				break
-			}
-			scan += 1
+	var badCount: I64 = 0
+	var i = 0
+	for i < n {
+		let b = host.ByteAt(i)
+		if !isV6 && (IsUnreserved(b) || IsSubDelim(b)) {
+			i += 1
+			continue
 		}
-		if firstBad < 0 { return host }
+		if !(isV6 && b == b':') && !(IsUnreserved(b) || IsSubDelim(b)) {
+			badCount += 1
+		}
+		i += 1
 	}
-	let sb = StringBuilder.New()
+	if !isV6 && badCount == 0 { return host }
+	let bracketLen: I64 = if isV6 { 2 } else { 0 }
+	let sb = StringBuilder.WithCapacity(n + badCount * 2 + bracketLen)
 	if isV6 {
 		sb.AppendByte(b'[')
 	}
-	var i = 0
-	for i < host.Len() {
+	i = 0
+	for i < n {
 		let b = host.ByteAt(i)
 		if isV6 && b == b':' {
 			sb.AppendByte(b':')
@@ -308,7 +287,7 @@ pub struct Values {
 def Values {
 	/// Creates an empty `Values` map.
 	pub fun New() -> Values {
-		Values{ entries: [:] }
+		Values{ entries: Map[String, List[String]].WithCapacity(8) }
 	}
 
 	/// Returns the first value associated with `key`, or `""` if absent.
@@ -320,23 +299,23 @@ def Values {
 	/// Returns the first value associated with `key`, or `fallback` if absent.
 
 	pub fun GetOr(self, key: String, fallback: String) -> String {
-		let list = self.entries.GetOr(key, [])
-		if list.Len() > 0 {
-			list[0]
-		} else {
-			fallback
+		match self.entries.Get(key) {
+			.Some(list) => if list.Len() > 0 { list[0] } else { fallback }
+			.None => fallback
 		}
 	}
 
 	/// Returns a fresh list containing all values associated with `key`.
 
 	pub fun GetAll(self, key: String) -> List[String] {
-		let src = self.entries.GetOr(key, [])
-		let copy: List[String] = []
-		for item in src {
-			copy.Push(item)
+		match self.entries.Get(key) {
+			.Some(src) => {
+				let copy = List[String].WithCapacity(src.Len())
+				copy.AppendAll(src)
+				copy
+			}
+			.None => []
 		}
-		copy
 	}
 
 	/// Returns `true` if `key` exists in `self`.
@@ -354,9 +333,14 @@ def Values {
 	/// Appends `val` to the list of values associated with `key`.
 
 	pub fun Add(var self, key: String, val: String) {
-		let list = self.entries.GetOr(key, [])
-		list.Push(val)
-		self.entries.Set(key, list)
+		match self.entries.Get(key) {
+			.Some(list) => list.Push(val)
+			.None => {
+				let list = List[String].WithCapacity(2)
+				list.Push(val)
+				self.entries.Set(key, list)
+			}
+		}
 	}
 
 	/// Removes `key` and all its values, returning `true` if `key` was present.
@@ -383,19 +367,28 @@ def Values {
 
 	pub fun Encode(self) -> String {
 		let ks = self.Keys()
-		let sb = StringBuilder.New()
+		var cap: I64 = 0
+		for k in ks {
+			cap += k.Len() + 1
+			if let .Some(vs) = self.entries.Get(k) {
+				for v in vs {
+					cap += v.Len() + 2
+				}
+			}
+		}
+		let sb = StringBuilder.WithCapacity(cap)
 		var first = true
 		for k in ks {
-			let ek = QueryEscape(k)
-			let vs = self.entries.GetOr(k, [])
-			for v in vs {
-				if !first {
-					sb.AppendByte(b'&')
+			if let .Some(vs) = self.entries.Get(k) {
+				for v in vs {
+					if !first {
+						sb.AppendByte(b'&')
+					}
+					first = false
+					AppendQueryEscape(sb, k)
+					sb.AppendByte(b'=')
+					AppendQueryEscape(sb, v)
 				}
-				first = false
-				sb.Append(ek)
-				sb.AppendByte(b'=')
-				sb.Append(QueryEscape(v))
 			}
 		}
 		sb.Build()
@@ -403,14 +396,16 @@ def Values {
 }
 
 fun ParsePairs(raw: String) -> Values ! String {
-	var out = Values.New()
+	let pairCount = CountByte(raw, b'&') + 1
+	let cap = if pairCount > 64 { 64 } else { pairCount }
+	var out = Values{ entries: Map[String, List[String]].WithCapacity(cap) }
 	var pos = 0
 	for pos <= raw.Len() {
 		var amp = pos
 		for amp < raw.Len() && raw.ByteAt(amp) != b'&' {
 			amp += 1
 		}
-		let part = raw.Slice(pos, amp)
+		let part = raw[pos..amp]
 		pos = amp + 1
 		if part.Len() == 0 { continue }
 		let eq = IndexOfByte(part, b'=')
@@ -418,8 +413,8 @@ fun ParsePairs(raw: String) -> Values ! String {
 			let k = try QueryUnescape(part)
 			out.Add(k, "")
 		} else {
-			let k = try QueryUnescape(part.Slice(0, eq))
-			let v = try QueryUnescape(part.Slice(eq + 1, part.Len()))
+			let k = try QueryUnescape(part[0..eq])
+			let v = try QueryUnescape(part[eq + 1..part.Len()])
 			out.Add(k, v)
 		}
 	}
@@ -428,7 +423,7 @@ fun ParsePairs(raw: String) -> Values ! String {
 
 /// Parses a URL query string (with or without a leading `'?'`) into `Values`.
 pub fun ParseQuery(query: String) -> Values ! String {
-	let q = if query.StartsWith("?") { query.Slice(1, query.Len()) } else { query }
+	let q = if query.StartsWith("?") { query[1..query.Len()] } else { query }
 	ParsePairs(q)
 }
 
@@ -442,7 +437,7 @@ pub fun CleanPath(path: String) -> String {
 	if path == "" { return "" }
 	let n = path.Len()
 	var pos: I64 = 0
-	let out: List[String] = []
+	let out = List[String].WithCapacity(CountByte(path, b'/') + 2)
 	for pos < n {
 		// A. Remove leading `../` or `./`
 		if StartsWithAt(path, pos, "../") {
@@ -493,10 +488,10 @@ pub fun CleanPath(path: String) -> String {
 		for slash < n && path.ByteAt(slash) != b'/' {
 			slash += 1
 		}
-		out.Push(path.Slice(pos, slash))
+		out.Push(path[pos..slash])
 		pos = slash
 	}
-	let sb = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(n)
 	for seg in out {
 		sb.Append(seg)
 	}
@@ -506,26 +501,23 @@ pub fun CleanPath(path: String) -> String {
 /// Escapes any unescaped/safe-violating byte in a raw path while preserving valid `%XX` triplets.
 fun SanitizeRawPath(raw: String) -> String {
 	let n = raw.Len()
-	var needsEscape = false
+	var outLen: I64 = 0
 	var i = 0
 	for i < n {
 		let b = raw.ByteAt(i)
-		if b == b'%' {
-			if i + 2 < n && HexVal(raw.ByteAt(i + 1)) >= 0 && HexVal(raw.ByteAt(i + 2)) >= 0 {
-				i += 3
-				continue
-			}
-			needsEscape = true
-			break
+		if b == b'%' && i + 2 < n && HexVal(raw.ByteAt(i + 1)) >= 0 && HexVal(raw.ByteAt(i + 2)) >= 0 {
+			outLen += 3
+			i += 3
+		} else if IsFullPathSafe(b) {
+			outLen += 1
+			i += 1
+		} else {
+			outLen += 3
+			i += 1
 		}
-		if !IsFullPathSafe(b) {
-			needsEscape = true
-			break
-		}
-		i += 1
 	}
-	if !needsEscape { return raw }
-	let sb = StringBuilder.New()
+	if outLen == n { return raw }
+	let sb = StringBuilder.WithCapacity(outLen)
 	i = 0
 	for i < n {
 		let b = raw.ByteAt(i)
@@ -617,8 +609,8 @@ fun ExtractScheme(s: String) -> struct(String, String) ! String {
 		let b = s.ByteAt(i)
 		if b == b':' {
 			if i == 0 { return .Err("url: missing protocol scheme") }
-			let scheme = AsciiToLowerNeeded(s.Slice(0, i))
-			return .Ok(.(scheme, s.Slice(i + 1, s.Len())))
+			let scheme = AsciiToLowerNeeded(s[0..i])
+			return .Ok(.(scheme, s[i + 1..s.Len()]))
 		}
 		if i == 0 {
 			if !IsAlpha(b) { return .Ok(.("", s)) }
@@ -648,8 +640,8 @@ pub fun Parse(raw: String) -> Url ! String {
 	var fragment = ""
 	let hashIdx = IndexOfByte(rest, b'#')
 	if hashIdx >= 0 {
-		fragment = try PathUnescape(rest.Slice(hashIdx + 1, rest.Len()))
-		rest = rest.Slice(0, hashIdx)
+		fragment = try PathUnescape(rest[hashIdx + 1..rest.Len()])
+		rest = rest[0..hashIdx]
 	}
 
 	let sp = try ExtractScheme(rest)
@@ -659,21 +651,29 @@ pub fun Parse(raw: String) -> Url ! String {
 	var rawQuery = ""
 	let qIdx = IndexOfByte(rest, b'?')
 	if qIdx >= 0 {
-		rawQuery = rest.Slice(qIdx + 1, rest.Len())
+		rawQuery = rest[qIdx + 1..rest.Len()]
 		if IndexOfByte(rawQuery, b' ') >= 0 {
 			return .Err("url: invalid space in query")
 		}
-		rest = rest.Slice(0, qIdx)
+		rest = rest[0..qIdx]
+	}
+
+	if scheme == "" && rest != "" && !rest.StartsWith("/") {
+		let segEnd = IndexOfByte(rest, b'/')
+		let firstSeg = if segEnd >= 0 { rest[0..segEnd] } else { rest }
+		if IndexOfByte(firstSeg, b':') >= 0 {
+			return .Err("url: first path segment in URL cannot contain colon")
+		}
 	}
 
 	if rest.StartsWith("//") {
-		let afterSlashes = rest.Slice(2, rest.Len())
+		let afterSlashes = rest[2..rest.Len()]
 		let slashIdx = IndexOfByte(afterSlashes, b'/')
-		let authority = if slashIdx >= 0 { afterSlashes.Slice(0, slashIdx) } else { afterSlashes }
+		let authority = if slashIdx >= 0 { afterSlashes[0..slashIdx] } else { afterSlashes }
 		if IndexOfByte(authority, b' ') >= 0 {
 			return .Err("url: invalid space in authority")
 		}
-		let rawPath = if slashIdx >= 0 { afterSlashes.Slice(slashIdx, afterSlashes.Len()) } else { "" }
+		let rawPath = if slashIdx >= 0 { afterSlashes[slashIdx..afterSlashes.Len()] } else { "" }
 
 		var hasUser = false
 		var hasPassword = false
@@ -684,13 +684,13 @@ pub fun Parse(raw: String) -> Url ! String {
 		let atIdx = LastIndexOfByte(authority, b'@')
 		if atIdx >= 0 {
 			hasUser = true
-			let userinfo = authority.Slice(0, atIdx)
-			hostport = authority.Slice(atIdx + 1, authority.Len())
+			let userinfo = authority[0..atIdx]
+			hostport = authority[atIdx + 1..authority.Len()]
 			let colonIdx = IndexOfByte(userinfo, b':')
 			if colonIdx >= 0 {
 				hasPassword = true
-				username = try PathUnescape(userinfo.Slice(0, colonIdx))
-				password = try PathUnescape(userinfo.Slice(colonIdx + 1, userinfo.Len()))
+				username = try PathUnescape(userinfo[0..colonIdx])
+				password = try PathUnescape(userinfo[colonIdx + 1..userinfo.Len()])
 				_ = try ValidateUserinfo(username)
 				_ = try ValidateUserinfo(password)
 			} else {
@@ -704,18 +704,18 @@ pub fun Parse(raw: String) -> Url ! String {
 		if hostport.StartsWith("[") {
 			let closeIdx = IndexOfByte(hostport, b']')
 			if closeIdx < 0 { return .Err("url: missing closing ']' in IPv6 host") }
-			let inner = hostport.Slice(1, closeIdx)
+			let inner = hostport[1..closeIdx]
 			if inner.Len() == 0 || IndexOfByte(inner, b':') < 0 {
 				return .Err("url: invalid IPv6 host literal")
 			}
-			host = (try PathUnescape(inner)).ToLower()
+			host = (try PathUnescape(inner)).ToAsciiLower()
 			_ = try ValidateHost(host, true)
-			let tail = hostport.Slice(closeIdx + 1, hostport.Len())
+			let tail = hostport[closeIdx + 1..hostport.Len()]
 			if tail.Len() > 0 {
 				if !tail.StartsWith(":") {
 					return .Err("url: unexpected characters after IPv6 host")
 				}
-				port = tail.Slice(1, tail.Len())
+				port = tail[1..tail.Len()]
 				_ = try ValidatePort(port)
 			}
 		} else {
@@ -728,12 +728,12 @@ pub fun Parse(raw: String) -> Url ! String {
 				if firstColon != lastColon {
 					return .Err("url: IPv6 host must be enclosed in '[' and ']'")
 				}
-				host = (try PathUnescape(hostport.Slice(0, firstColon))).ToLower()
+				host = (try PathUnescape(hostport[0..firstColon])).ToAsciiLower()
 				_ = try ValidateHost(host, false)
-				port = hostport.Slice(firstColon + 1, hostport.Len())
+				port = hostport[firstColon + 1..hostport.Len()]
 				_ = try ValidatePort(port)
 			} else {
-				host = (try PathUnescape(hostport)).ToLower()
+				host = (try PathUnescape(hostport)).ToAsciiLower()
 				_ = try ValidateHost(host, false)
 			}
 		}
@@ -783,7 +783,7 @@ fun MergePaths(base: Url, relPath: String) -> String {
 	}
 	let slash = LastIndexOfByte(base.path, b'/')
 	if slash < 0 { return relPath }
-	base.path.Slice(0, slash + 1) + relPath
+	base.path[0..slash + 1] + relPath
 }
 
 def Url {
@@ -836,21 +836,23 @@ def Url {
 
 	pub fun RequestUri(self) -> String {
 		if self.opaque != "" {
-			var res = self.opaque
-			if self.rawQuery != "" {
-				res = res + "?" + self.rawQuery
-			}
-			return res
+			if self.rawQuery == "" { return self.opaque }
+			let sb = StringBuilder.WithCapacity(self.opaque.Len() + 1 + self.rawQuery.Len())
+			sb.Append(self.opaque)
+			sb.AppendByte(b'?')
+			sb.Append(self.rawQuery)
+			return sb.Build()
 		}
 		var ep = if self.rawPath != "" && RawPathMatchesPath(self.rawPath, self.path) { SanitizeRawPath(self.rawPath) } else { EscapeFullPath(self.path, true) }
 		if ep == "" {
 			ep = "/"
 		}
-		if self.rawQuery != "" {
-			ep + "?" + self.rawQuery
-		} else {
-			ep
-		}
+		if self.rawQuery == "" { return ep }
+		let sb = StringBuilder.WithCapacity(ep.Len() + 1 + self.rawQuery.Len())
+		sb.Append(ep)
+		sb.AppendByte(b'?')
+		sb.Append(self.rawQuery)
+		sb.Build()
 	}
 
 	/// Appends one or more path segments to `self.path`, cleaning `.` and `..` segments.
@@ -859,7 +861,11 @@ def Url {
 		var next = self
 		if segments.Len() == 0 { return next }
 		var endsWithSlash = self.path.Len() > 0 && self.path.ByteAt(self.path.Len() - 1) == b'/'
-		let sb = StringBuilder.New()
+		var cap = self.path.Len()
+		for seg in segments {
+			cap += seg.Len() + 1
+		}
+		let sb = StringBuilder.WithCapacity(cap)
 		sb.Append(self.path)
 		for seg in segments {
 			if seg == "" { continue }
@@ -867,7 +873,7 @@ def Url {
 			if !segStartsSlash && (sb.Len() == 0 || !endsWithSlash) {
 				sb.AppendByte(b'/')
 			} else if endsWithSlash && segStartsSlash {
-				sb.Append(seg.Slice(1, seg.Len()))
+				sb.Append(seg[1..seg.Len()])
 				endsWithSlash = seg.EndsWith("/")
 				continue
 			}
@@ -944,7 +950,8 @@ def Url {
 		if self.path == "*" && self.scheme == "" && self.host == "" && self.rawQuery == "" && self.fragment == "" {
 			return "*"
 		}
-		let sb = StringBuilder.New()
+		var cap = self.scheme.Len() + self.opaque.Len() + self.username.Len() + self.password.Len() + self.host.Len() + self.port.Len() + self.path.Len() + self.rawPath.Len() + self.rawQuery.Len() + self.fragment.Len() + 12
+		let sb = StringBuilder.WithCapacity(cap)
 		if self.scheme != "" {
 			sb.Append(AsciiToLowerNeeded(self.scheme))
 			sb.AppendByte(b':')
