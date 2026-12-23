@@ -1,6 +1,6 @@
 # url
 
-Pure-Lin RFC 3986 URL, query string, percent-encoding, and `application/x-www-form-urlencoded` parser and builder for the [Lin](https://github.com/mogud/lin) programming language.
+Pure-Lin RFC 3986 URL, query string, percent-encoding, and `application/x-www-form-urlencoded` parser and builder for the [Lin](https://github.com/linlang-dev/lin) programming language.
 
 ## Features
 
