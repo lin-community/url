@@ -1,0 +1,84 @@
+// Structured error types for URL parsing, query decoding, and percent-encoding.
+
+/// Classification of errors returned by `url`.
+pub enum UrlErrorKind {
+	InvalidInput
+	InvalidScheme
+	InvalidHost
+	InvalidPort
+	InvalidEncoding
+	InvalidPath
+}
+
+def UrlErrorKind: Eq {
+	/// Returns `true` when both error kinds are identical.
+	pub fun Eq(self, other: UrlErrorKind) -> Bool {
+		match self {
+			.InvalidInput => match other {
+				.InvalidInput => true
+				_ => false
+			}
+			.InvalidScheme => match other {
+				.InvalidScheme => true
+				_ => false
+			}
+			.InvalidHost => match other {
+				.InvalidHost => true
+				_ => false
+			}
+			.InvalidPort => match other {
+				.InvalidPort => true
+				_ => false
+			}
+			.InvalidEncoding => match other {
+				.InvalidEncoding => true
+				_ => false
+			}
+			.InvalidPath => match other {
+				.InvalidPath => true
+				_ => false
+			}
+		}
+	}
+}
+
+def UrlErrorKind: ToString {
+	/// Returns a stable lowercase label for this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidInput => "invalid_input"
+			.InvalidScheme => "invalid_scheme"
+			.InvalidHost => "invalid_host"
+			.InvalidPort => "invalid_port"
+			.InvalidEncoding => "invalid_encoding"
+			.InvalidPath => "invalid_path"
+		}
+	}
+}
+
+/// Structured error returned by fallible functions in `url`.
+pub struct UrlError {
+	pub kind: UrlErrorKind
+	pub message: String
+}
+
+def UrlError {
+	/// Creates a new `UrlError` with the given `kind` and human-readable `message`.
+	pub fun New(kind: UrlErrorKind, message: String) -> UrlError {
+		UrlError{ kind: kind; message: message }
+	}
+}
+
+def UrlError: Eq {
+	/// Returns `true` when both errors have the same kind and message.
+	pub fun Eq(self, other: UrlError) -> Bool {
+		self.kind == other.kind && self.message == other.message
+	}
+}
+
+def UrlError: ToString {
+	/// Formats this error as `kind: message`.
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}

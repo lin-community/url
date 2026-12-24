@@ -16,16 +16,23 @@
 ## Module `src`
 Pure-Lin RFC 3986 URL, query string, percent-encoding, and `application/x-www-form-urlencoded` parser and builder.
 - `pub fun QueryEscape(s: String) -> String` — Escapes `s` for safe inclusion in a URL query parameter or `application/x-www-form-urlencoded` payload (`' '` becomes `'+'`).
-- `pub fun QueryUnescape(s: String) -> Result[String,String]` — Unescapes a query or form-encoded string (`'+'` becomes `' '` and `%XX` becomes the corresponding byte).
+- `pub fun QueryUnescape(s: String) -> Result[String,UrlError]` — Unescapes a query or form-encoded string (`'+'` becomes `' '` and `%XX` becomes the corresponding byte).
 - `pub fun PathEscape(s: String) -> String` — Escapes a single URL path segment (`'/'`, `'?'`, `'#'`, `':'`, `' '` and non-ASCII bytes are percent-encoded).
-- `pub fun PathUnescape(s: String) -> Result[String,String]` — Unescapes a percent-encoded path or URI component (`'+'` is preserved literally).
+- `pub fun PathUnescape(s: String) -> Result[String,UrlError]` — Unescapes a percent-encoded path or URI component (`'+'` is preserved literally).
+- `pub enum UrlErrorKind { InvalidInput InvalidScheme InvalidHost InvalidPort InvalidEncoding InvalidPath }` — Classification of errors returned by `url`.
+- `pub fun UrlErrorKind.Eq(self, other: UrlErrorKind) -> Bool` — Returns `true` when both error kinds are identical.
+- `pub fun UrlErrorKind.ToString(self) -> String` — Returns a stable lowercase label for this error kind.
+- `pub struct UrlError { pub kind: UrlErrorKind pub message: String }` — Structured error returned by fallible functions in `url`.
+- `pub fun UrlError.New(kind: UrlErrorKind, message: String) -> UrlError` — Creates a new `UrlError` with the given `kind` and human-readable `message`.
+- `pub fun UrlError.Eq(self, other: UrlError) -> Bool` — Returns `true` when both errors have the same kind and message.
+- `pub fun UrlError.ToString(self) -> String` — Formats this error as `kind: message`.
 - `pub fun CleanPath(path: String) -> String` — Removes `.` and `..` dot-segments from a URL path according to RFC 3986 §5.2.4.
 - `pub struct Url { pub scheme: String pub opaque: String pub hasAuthority: Bool pub hasUser: Bool pub hasPassword: Bool pub username: String pub password: String pub host: String pub port: String pub path: String pub rawPath: String pub rawQuery: String pub fragment: String }` — Parsed RFC 3986 URL / URI reference.
-- `pub fun Parse(raw: String) -> Result[Url,String]` — Parses an absolute or relative RFC 3986 URL / URI reference.
+- `pub fun Parse(raw: String) -> Result[Url,UrlError]` — Parses an absolute or relative RFC 3986 URL / URI reference.
 - `pub fun Url.IsAbs(self) -> Bool` — Returns `true` if the URL specifies a scheme (e.g. `https`).
 - `pub fun Url.HostPort(self) -> String` — Formats the host and optional port (`example.com:8080` or `[::1]:8080`).
 - `pub fun Url.EffectivePort(self) -> I64` — Returns the explicit port number, or the standard port for `http`/`ws` (80), `https`/`wss` (443), `ftp` (21), or `0` if unknown.
-- `pub fun Url.Query(self) -> Result[Values,String]` — Parses `self.rawQuery` into `Values`.
+- `pub fun Url.Query(self) -> Result[Values,UrlError]` — Parses `self.rawQuery` into `Values`.
 - `pub fun Url.WithQuery(self, vals: Values) -> Url` — Returns a copy of `self` with `rawQuery` set to `vals.Encode()`.
 - `pub fun Url.RequestUri(self) -> String` — Returns the encoded `path[?query]` suitable for an HTTP request line (defaults empty path to `"/"`).
 - `pub fun Url.JoinPath(self, segments: List[String]) -> Url` — Appends one or more path segments to `self.path`, cleaning `.` and `..` segments.
@@ -43,6 +50,6 @@ Pure-Lin RFC 3986 URL, query string, percent-encoding, and `application/x-www-fo
 - `pub fun Values.Keys(self) -> List[String]` — Returns all keys sorted lexicographically.
 - `pub fun Values.Len(self) -> I64` — Returns the number of distinct keys.
 - `pub fun Values.Encode(self) -> String` — Encodes `self` into deterministic `key=value&...` query/form format sorted by key.
-- `pub fun ParseQuery(query: String) -> Result[Values,String]` — Parses a URL query string (with or without a leading `'?'`) into `Values`.
-- `pub fun ParseForm(body: String) -> Result[Values,String]` — Parses an `application/x-www-form-urlencoded` body into `Values`.
+- `pub fun ParseQuery(query: String) -> Result[Values,UrlError]` — Parses a URL query string (with or without a leading `'?'`) into `Values`.
+- `pub fun ParseForm(body: String) -> Result[Values,UrlError]` — Parses an `application/x-www-form-urlencoded` body into `Values`.
 

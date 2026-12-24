@@ -11,13 +11,15 @@
 - **百分号编码**：提供 `QueryEscape` / `QueryUnescape`（空格编码为 `+`）与 `PathEscape` / `PathUnescape`；query/form 编解码委托给基于 `Slice[U8]` 的 `std.encoding` 并提供零分配安全快路径，热点解析/格式化路径使用原生 `s[a..b]` 切片与 `WithCapacity` 预分配。
 - **路径与引用解析**：实现 RFC 3986 §5.2 `Resolve`、§5.2.4 `CleanPath`、`JoinPath` 以及面向 `std.http` 的 `RequestUri`。
 
+- **结构化错误类型**：可失败 API（`Parse`、`Query`、`ParseQuery`、`ParseForm`、`QueryUnescape`、`PathUnescape`）统一返回 `! UrlError`，包含 `UrlErrorKind`（`InvalidInput`、`InvalidScheme`、`InvalidHost`、`InvalidPort`、`InvalidEncoding`、`InvalidPath`）。
+
 ## 安装
 
 请通过 `lin add lin-community/url` 添加至 `lin.toml`：
 
 ```toml
 [dependencies]
-"lin-community/url" = "*"
+"lin-community/url" = "0.2.0"
 ```
 
 ```bash

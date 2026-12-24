@@ -9,11 +9,13 @@ Pure-Lin RFC 3986 URL, query string, percent-encoding, and `application/x-www-fo
 - **Percent-encoding**: `QueryEscape` / `QueryUnescape` (`+` as space) and `PathEscape` / `PathUnescape`; query/form codecs delegate to `std.encoding` over `Slice[U8]` with allocation-free safe fast paths, and hot parsing/formatting paths use native `s[a..b]` slices plus `WithCapacity` preallocation.
 - **Path & Reference resolution**: RFC 3986 §5.2 `Resolve`, §5.2.4 `CleanPath`, `JoinPath`, and `RequestUri` for `std.http`.
 
+- **Typed structured errors**: fallible APIs (`Parse`, `Query`, `ParseQuery`, `ParseForm`, `QueryUnescape`, `PathUnescape`) return `! UrlError` with `UrlErrorKind` (`InvalidInput`, `InvalidScheme`, `InvalidHost`, `InvalidPort`, `InvalidEncoding`, `InvalidPath`).
+
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/url" = "0.1.5"
+"lin-community/url" = "0.2.0"
 ```
 
 ```bash

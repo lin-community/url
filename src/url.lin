@@ -19,51 +19,57 @@ pub struct Url {
 	pub fragment: String = ""
 }
 
-fun ValidateHost(host: String, isIpv6: Bool) -> Unit ! String {
+fun ValidateHost(host: String, isIpv6: Bool) -> Unit ! UrlError {
 	var i = 0
 	for i < host.Len() {
 		let b = host.ByteAt(i)
 		if b < 0x20 as U8 || b == 0x7F as U8 || b == b' ' || b == b'/' || b == b'\\' || b == b'?' || b == b'#' || b == b'@' || b == b'"' || b == b'<' || b == b'>' || b == b'[' || b == b']' || !isIpv6 && b == b':' {
-			return .Err("url: invalid character in host")
+			return .Err(UrlError.New(.InvalidHost, "invalid character in host"))
 		}
 		i += 1
 	}
 	.Ok(.())
 }
 
-fun ValidateUserinfo(userinfo: String) -> Unit ! String {
+fun ValidateUserinfo(userinfo: String) -> Unit ! UrlError {
 	var i = 0
 	for i < userinfo.Len() {
 		let b = userinfo.ByteAt(i)
 		if b < 0x20 as U8 || b == 0x7F as U8 || b == b' ' || b == b'/' || b == b'\\' {
-			return .Err("url: invalid character in userinfo")
+			return .Err(UrlError.New(.InvalidInput, "invalid character in userinfo"))
 		}
 		i += 1
 	}
 	.Ok(.())
 }
 
-fun ValidatePort(port: String) -> I64 ! String {
+fun ValidatePort(port: String) -> I64 ! UrlError {
 	if port.Len() == 0 { return .Ok(0) }
 	var acc: I64 = 0
 	var i = 0
 	for i < port.Len() {
 		let b = port.ByteAt(i)
-		if !IsDigit(b) { return .Err("url: non-numeric port") }
+		if !IsDigit(b) { return .Err(UrlError.New(.InvalidPort, "non-numeric port")) }
 		acc = acc * 10 + (b - b'0') as I64
-		if acc > 65535 { return .Err("url: port out of range (1..65535)") }
+		if acc > 65535 {
+			return .Err(UrlError.New(.InvalidPort, "port out of range (1..65535)"))
+		}
 		i += 1
 	}
-	if acc <= 0 { return .Err("url: port out of range (1..65535)") }
+	if acc <= 0 {
+		return .Err(UrlError.New(.InvalidPort, "port out of range (1..65535)"))
+	}
 	.Ok(acc)
 }
 
-fun ExtractScheme(s: String) -> struct(String, String) ! String {
+fun ExtractScheme(s: String) -> struct(String, String) ! UrlError {
 	var i = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
 		if b == b':' {
-			if i == 0 { return .Err("url: missing protocol scheme") }
+			if i == 0 {
+				return .Err(UrlError.New(.InvalidScheme, "missing protocol scheme"))
+			}
 			let scheme = AsciiToLowerNeeded(s[0..i])
 			return .Ok(.(scheme, s[i + 1..s.Len()]))
 		}
@@ -80,12 +86,12 @@ fun ExtractScheme(s: String) -> struct(String, String) ! String {
 }
 
 /// Parses an absolute or relative RFC 3986 URL / URI reference.
-pub fun Parse(raw: String) -> Url ! String {
+pub fun Parse(raw: String) -> Url ! UrlError {
 	var ci = 0
 	for ci < raw.Len() {
 		let c = raw.ByteAt(ci)
 		if c < 0x20 as U8 || c == 0x7F as U8 {
-			return .Err("url: invalid control character in URL")
+			return .Err(UrlError.New(.InvalidInput, "invalid control character in URL"))
 		}
 		ci += 1
 	}
@@ -108,7 +114,7 @@ pub fun Parse(raw: String) -> Url ! String {
 	if qIdx >= 0 {
 		rawQuery = rest[qIdx + 1..rest.Len()]
 		if IndexOfByte(rawQuery, b' ') >= 0 {
-			return .Err("url: invalid space in query")
+			return .Err(UrlError.New(.InvalidInput, "invalid space in query"))
 		}
 		rest = rest[0..qIdx]
 	}
@@ -117,7 +123,7 @@ pub fun Parse(raw: String) -> Url ! String {
 		let segEnd = IndexOfByte(rest, b'/')
 		let firstSeg = if segEnd >= 0 { rest[0..segEnd] } else { rest }
 		if IndexOfByte(firstSeg, b':') >= 0 {
-			return .Err("url: first path segment in URL cannot contain colon")
+			return .Err(UrlError.New(.InvalidPath, "first path segment in URL cannot contain colon"))
 		}
 	}
 
@@ -126,7 +132,7 @@ pub fun Parse(raw: String) -> Url ! String {
 		let slashIdx = IndexOfByte(afterSlashes, b'/')
 		let authority = if slashIdx >= 0 { afterSlashes[0..slashIdx] } else { afterSlashes }
 		if IndexOfByte(authority, b' ') >= 0 {
-			return .Err("url: invalid space in authority")
+			return .Err(UrlError.New(.InvalidInput, "invalid space in authority"))
 		}
 		let rawPath = if slashIdx >= 0 { afterSlashes[slashIdx..afterSlashes.Len()] } else { "" }
 
@@ -158,30 +164,32 @@ pub fun Parse(raw: String) -> Url ! String {
 		var port = ""
 		if hostport.StartsWith("[") {
 			let closeIdx = IndexOfByte(hostport, b']')
-			if closeIdx < 0 { return .Err("url: missing closing ']' in IPv6 host") }
+			if closeIdx < 0 {
+				return .Err(UrlError.New(.InvalidHost, "missing closing ']' in IPv6 host"))
+			}
 			let inner = hostport[1..closeIdx]
 			if inner.Len() == 0 || IndexOfByte(inner, b':') < 0 {
-				return .Err("url: invalid IPv6 host literal")
+				return .Err(UrlError.New(.InvalidHost, "invalid IPv6 host literal"))
 			}
 			host = (try PathUnescape(inner)).ToAsciiLower()
 			_ = try ValidateHost(host, true)
 			let tail = hostport[closeIdx + 1..hostport.Len()]
 			if tail.Len() > 0 {
 				if !tail.StartsWith(":") {
-					return .Err("url: unexpected characters after IPv6 host")
+					return .Err(UrlError.New(.InvalidHost, "unexpected characters after IPv6 host"))
 				}
 				port = tail[1..tail.Len()]
 				_ = try ValidatePort(port)
 			}
 		} else {
 			if IndexOfByte(hostport, b'[') >= 0 || IndexOfByte(hostport, b']') >= 0 {
-				return .Err("url: invalid bracket in host")
+				return .Err(UrlError.New(.InvalidHost, "invalid bracket in host"))
 			}
 			let firstColon = IndexOfByte(hostport, b':')
 			if firstColon >= 0 {
 				let lastColon = LastIndexOfByte(hostport, b':')
 				if firstColon != lastColon {
-					return .Err("url: IPv6 host must be enclosed in '[' and ']'")
+					return .Err(UrlError.New(.InvalidHost, "IPv6 host must be enclosed in '[' and ']'"))
 				}
 				host = (try PathUnescape(hostport[0..firstColon])).ToAsciiLower()
 				_ = try ValidateHost(host, false)
@@ -212,7 +220,7 @@ pub fun Parse(raw: String) -> Url ! String {
 
 	if scheme != "" && rest != "" && !rest.StartsWith("/") {
 		if IndexOfByte(rest, b' ') >= 0 {
-			return .Err("url: invalid space in opaque URL")
+			return .Err(UrlError.New(.InvalidInput, "invalid space in opaque URL"))
 		}
 		return .Ok(Url{
 			scheme: scheme
@@ -266,7 +274,7 @@ def Url {
 
 	/// Parses `self.rawQuery` into `Values`.
 
-	pub fun Query(self) -> Values ! String {
+	pub fun Query(self) -> Values ! UrlError {
 		ParseQuery(self.rawQuery)
 	}
 

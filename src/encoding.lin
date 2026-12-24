@@ -162,7 +162,7 @@ pub fun QueryEscape(s: String) -> String {
 	s
 }
 
-fun UnescapeInternal(s: String, plusAsSpace: Bool) -> String ! String {
+fun UnescapeInternal(s: String, plusAsSpace: Bool) -> String ! UrlError {
 	let n = s.Len()
 	// Fast path: return original string when no escape sequence or '+'->space conversion is needed.
 	var scan = 0
@@ -176,12 +176,12 @@ fun UnescapeInternal(s: String, plusAsSpace: Bool) -> String ! String {
 	let res = if plusAsSpace { encoding.FormUrlDecode(s) } else { encoding.UrlDecode(s) }
 	match res {
 		.Ok(decoded) => .Ok(String.FromBytes(decoded.AsSlice()))
-		.Err(e) => .Err(e.ToString())
+		.Err(e) => .Err(UrlError.New(.InvalidEncoding, e.ToString()))
 	}
 }
 
 /// Unescapes a query or form-encoded string (`'+'` becomes `' '` and `%XX` becomes the corresponding byte).
-pub fun QueryUnescape(s: String) -> String ! String {
+pub fun QueryUnescape(s: String) -> String ! UrlError {
 	UnescapeInternal(s, true)
 }
 
@@ -191,7 +191,7 @@ pub fun PathEscape(s: String) -> String {
 }
 
 /// Unescapes a percent-encoded path or URI component (`'+'` is preserved literally).
-pub fun PathUnescape(s: String) -> String ! String {
+pub fun PathUnescape(s: String) -> String ! UrlError {
 	UnescapeInternal(s, false)
 }
 

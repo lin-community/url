@@ -116,7 +116,7 @@ def Values {
 	}
 }
 
-fun ParsePairs(raw: String) -> Values ! String {
+fun ParsePairs(raw: String) -> Values ! UrlError {
 	let pairCount = CountByte(raw, b'&') + 1
 	let cap = if pairCount > 64 { 64 } else { pairCount }
 	var out = Values{ entries: Map[String, List[String]].WithCapacity(cap) }
@@ -143,12 +143,12 @@ fun ParsePairs(raw: String) -> Values ! String {
 }
 
 /// Parses a URL query string (with or without a leading `'?'`) into `Values`.
-pub fun ParseQuery(query: String) -> Values ! String {
+pub fun ParseQuery(query: String) -> Values ! UrlError {
 	let q = if query.StartsWith("?") { query[1..query.Len()] } else { query }
 	ParsePairs(q)
 }
 
 /// Parses an `application/x-www-form-urlencoded` body into `Values`.
-pub fun ParseForm(body: String) -> Values ! String {
+pub fun ParseForm(body: String) -> Values ! UrlError {
 	ParsePairs(body)
 }
