@@ -1,0 +1,125 @@
+// RFC 3986 §5.2.4 dot-segment cleaning, raw path sanitization, and path merging.
+
+/// Removes `.` and `..` dot-segments from a URL path according to RFC 3986 §5.2.4.
+pub fun CleanPath(path: String) -> String {
+	if path == "" { return "" }
+	let n = path.Len()
+	var pos: I64 = 0
+	let out = List[String].WithCapacity(CountByte(path, b'/') + 2)
+	for pos < n {
+		// A. Remove leading `../` or `./`
+		if StartsWithAt(path, pos, "../") {
+			pos += 3
+			continue
+		}
+		if StartsWithAt(path, pos, "./") {
+			pos += 2
+			continue
+		}
+		// B. Replace leading `/./` or `/.` with `/`
+		if StartsWithAt(path, pos, "/./") {
+			pos += 2
+			continue
+		}
+		if EqualsRange(path, pos, n, "/.") {
+			out.Push("/")
+			pos = n
+			break
+		}
+		// C. Replace leading `/../` or `/..` with `/` and pop last output segment
+		if StartsWithAt(path, pos, "/../") {
+			pos += 3
+			if out.Len() > 0 {
+				_ = out.Pop()
+			}
+			continue
+		}
+		if EqualsRange(path, pos, n, "/..") {
+			if out.Len() > 0 {
+				_ = out.Pop()
+			}
+			out.Push("/")
+			pos = n
+			break
+		}
+		// D. Remove standalone `.` or `..`
+		if EqualsRange(path, pos, n, ".") || EqualsRange(path, pos, n, "..") {
+			pos = n
+			break
+		}
+		// E. Move first path segment (including any initial `/`) to output
+		var start = pos
+		if path.ByteAt(pos) == b'/' {
+			start = pos + 1
+		}
+		var slash = start
+		for slash < n && path.ByteAt(slash) != b'/' {
+			slash += 1
+		}
+		out.Push(path[pos..slash])
+		pos = slash
+	}
+	let sb = StringBuilder.WithCapacity(n)
+	for seg in out {
+		sb.Append(seg)
+	}
+	sb.Build()
+}
+
+/// Escapes any unescaped/safe-violating byte in a raw path while preserving valid `%XX` triplets.
+fun SanitizeRawPath(raw: String) -> String {
+	let n = raw.Len()
+	var outLen: I64 = 0
+	var i = 0
+	for i < n {
+		let b = raw.ByteAt(i)
+		if b == b'%' && i + 2 < n && HexVal(raw.ByteAt(i + 1)) >= 0 && HexVal(raw.ByteAt(i + 2)) >= 0 {
+			outLen += 3
+			i += 3
+		} else if IsFullPathSafe(b) {
+			outLen += 1
+			i += 1
+		} else {
+			outLen += 3
+			i += 1
+		}
+	}
+	if outLen == n { return raw }
+	let sb = StringBuilder.WithCapacity(outLen)
+	i = 0
+	for i < n {
+		let b = raw.ByteAt(i)
+		if b == b'%' && i + 2 < n && HexVal(raw.ByteAt(i + 1)) >= 0 && HexVal(raw.ByteAt(i + 2)) >= 0 {
+			sb.AppendByte(b)
+			sb.AppendByte(raw.ByteAt(i + 1))
+			sb.AppendByte(raw.ByteAt(i + 2))
+			i += 3
+		} else if IsFullPathSafe(b) {
+			sb.AppendByte(b)
+			i += 1
+		} else {
+			AppendPctHex(sb, b)
+			i += 1
+		}
+	}
+	sb.Build()
+}
+
+/// Returns `true` when `rawPath` still decodes to the current `path` value.
+fun RawPathMatchesPath(rawPath: String, path: String) -> Bool {
+	if rawPath == "" { return false }
+	if rawPath == path { return true }
+	match PathUnescape(rawPath) {
+		.Ok(decoded) => decoded == path
+		.Err(_) => false
+	}
+}
+
+fun MergePaths(base: Url, relPath: String) -> String {
+	if (base.hasAuthority || base.host != "") && base.path == "" {
+		return "/" + relPath
+	}
+	let slash = LastIndexOfByte(base.path, b'/')
+	if slash < 0 { return relPath }
+	base.path[0..slash + 1] + relPath
+}

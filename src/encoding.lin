@@ -1,0 +1,280 @@
+// RFC 3986 percent-encoding, character classification, and string scan helpers.
+
+import std.encoding
+import std.strings
+
+const HEX_UPPER: String = "0123456789ABCDEF"
+
+fun HexVal(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
+	if b >= b'a' && b <= b'f' { return 10 + (b - b'a') as I64 }
+	if b >= b'A' && b <= b'F' { return 10 + (b - b'A') as I64 }
+	-1
+}
+
+fun AppendPctHex(sb: StringBuilder, b: U8) {
+	let v = b as I64
+	sb.AppendByte(b'%')
+	sb.AppendByte(HEX_UPPER.ByteAt(v >> 4 & 15))
+	sb.AppendByte(HEX_UPPER.ByteAt(v & 15))
+}
+
+fun IsAlpha(b: U8) -> Bool {
+	b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z'
+}
+
+fun IsDigit(b: U8) -> Bool {
+	b >= b'0' && b <= b'9'
+}
+
+fun IsUnreserved(b: U8) -> Bool {
+	IsAlpha(b) || IsDigit(b) || b == b'-' || b == b'_' || b == b'.' || b == b'~'
+}
+
+fun IsSubDelim(b: U8) -> Bool {
+	b == b'!' || b == b'$' || b == b'&' || b == b'\'' || b == b'(' || b == b')' || b == b'*' || b == b'+' || b == b',' || b == b';' || b == b'='
+}
+
+fun IsSegmentSafe(b: U8) -> Bool {
+	IsUnreserved(b) || IsSubDelim(b) || b == b'@'
+}
+
+fun IsFullPathSafe(b: U8) -> Bool {
+	IsSegmentSafe(b) || b == b'/' || b == b':'
+}
+
+fun IsUserinfoSafe(b: U8) -> Bool {
+	IsUnreserved(b) || IsSubDelim(b)
+}
+
+fun IsFragmentSafe(b: U8) -> Bool {
+	IsFullPathSafe(b) || b == b'?'
+}
+
+fun IndexOfByte(s: String, target: U8) -> I64 {
+	var i = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == target { return i }
+		i += 1
+	}
+	-1
+}
+
+fun LastIndexOfByte(s: String, target: U8) -> I64 {
+	var i = s.Len() - 1
+	for i >= 0 {
+		if s.ByteAt(i) == target { return i }
+		i -= 1
+	}
+	-1
+}
+
+fun CountByte(s: String, target: U8) -> I64 {
+	var count: I64 = 0
+	var i = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == target {
+			count += 1
+		}
+		i += 1
+	}
+	count
+}
+
+fun StartsWithAt(s: String, pos: I64, prefix: String) -> Bool {
+	let plen = prefix.Len()
+	if pos < 0 || pos + plen > s.Len() { return false }
+	var j = 0
+	for j < plen {
+		if s.ByteAt(pos + j) != prefix.ByteAt(j) { return false }
+		j += 1
+	}
+	true
+}
+
+fun EqualsRange(s: String, start: I64, end: I64, expected: String) -> Bool {
+	if end - start != expected.Len() { return false }
+	return StartsWithAt(s, start, expected)
+}
+
+/// Returns `s` unchanged when already lowercase ASCII; otherwise allocates a lowercase copy.
+fun AsciiToLowerNeeded(s: String) -> String {
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b >= b'A' && b <= b'Z' { return s.ToAsciiLower() }
+		i += 1
+	}
+	s
+}
+
+/// Escapes `s` using `isSafe`, returning the original string without allocation when all bytes are safe.
+fun EscapeBy(s: String, isSafe: (U8) -> Bool) -> String {
+	let n = s.Len()
+	var badCount: I64 = 0
+	var i = 0
+	for i < n {
+		if !isSafe(s.ByteAt(i)) {
+			badCount += 1
+		}
+		i += 1
+	}
+	if badCount == 0 { return s }
+	let sb = StringBuilder.WithCapacity(n + badCount * 2)
+	i = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if isSafe(b) {
+			sb.AppendByte(b)
+		} else {
+			AppendPctHex(sb, b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Appends `s` directly to `sb` using query/form percent-encoding without an intermediate escaped string.
+fun AppendQueryEscape(sb: StringBuilder, s: String) {
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b' ' {
+			sb.AppendByte(b'+')
+		} else if IsUnreserved(b) {
+			sb.AppendByte(b)
+		} else {
+			AppendPctHex(sb, b)
+		}
+		i += 1
+	}
+}
+
+/// Escapes `s` for safe inclusion in a URL query parameter or `application/x-www-form-urlencoded` payload (`' '` becomes `'+'`).
+pub fun QueryEscape(s: String) -> String {
+	let n = s.Len()
+	var i = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b == b' ' || !IsUnreserved(b) { return encoding.FormUrlEncode(s.Bytes()) }
+		i += 1
+	}
+	s
+}
+
+fun UnescapeInternal(s: String, plusAsSpace: Bool) -> String ! String {
+	let n = s.Len()
+	// Fast path: return original string when no escape sequence or '+'->space conversion is needed.
+	var scan = 0
+	for scan < n {
+		let b = s.ByteAt(scan)
+		if b == b'%' || plusAsSpace && b == b'+' { break }
+		scan += 1
+	}
+	if scan == n { return .Ok(s) }
+
+	let res = if plusAsSpace { encoding.FormUrlDecode(s) } else { encoding.UrlDecode(s) }
+	match res {
+		.Ok(decoded) => .Ok(String.FromBytes(decoded.AsSlice()))
+		.Err(e) => .Err(e.ToString())
+	}
+}
+
+/// Unescapes a query or form-encoded string (`'+'` becomes `' '` and `%XX` becomes the corresponding byte).
+pub fun QueryUnescape(s: String) -> String ! String {
+	UnescapeInternal(s, true)
+}
+
+/// Escapes a single URL path segment (`'/'`, `'?'`, `'#'`, `':'`, `' '` and non-ASCII bytes are percent-encoded).
+pub fun PathEscape(s: String) -> String {
+	EscapeBy(s, IsSegmentSafe)
+}
+
+/// Unescapes a percent-encoded path or URI component (`'+'` is preserved literally).
+pub fun PathUnescape(s: String) -> String ! String {
+	UnescapeInternal(s, false)
+}
+
+fun EscapeFullPath(p: String, allowLeadingColon: Bool) -> String {
+	let n = p.Len()
+	var badCount: I64 = 0
+	var seenSlash = false
+	var i = 0
+	for i < n {
+		let b = p.ByteAt(i)
+		if b == b'/' {
+			seenSlash = true
+		} else if b == b':' && !allowLeadingColon && !seenSlash || !IsFullPathSafe(b) {
+			badCount += 1
+		}
+		i += 1
+	}
+	if badCount == 0 { return p }
+
+	let sb = StringBuilder.WithCapacity(n + badCount * 2)
+	seenSlash = false
+	i = 0
+	for i < n {
+		let b = p.ByteAt(i)
+		if b == b'/' {
+			seenSlash = true
+			sb.AppendByte(b)
+		} else if b == b':' && !allowLeadingColon && !seenSlash {
+			AppendPctHex(sb, b)
+		} else if IsFullPathSafe(b) {
+			sb.AppendByte(b)
+		} else {
+			AppendPctHex(sb, b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun EscapeUserinfo(s: String) -> String {
+	EscapeBy(s, IsUserinfoSafe)
+}
+
+fun EscapeFragment(s: String) -> String {
+	EscapeBy(s, IsFragmentSafe)
+}
+
+fun EscapeHost(host: String) -> String {
+	let n = host.Len()
+	let isV6 = IndexOfByte(host, b':') >= 0
+	var badCount: I64 = 0
+	var i = 0
+	for i < n {
+		let b = host.ByteAt(i)
+		if !isV6 && (IsUnreserved(b) || IsSubDelim(b)) {
+			i += 1
+			continue
+		}
+		if !(isV6 && b == b':') && !(IsUnreserved(b) || IsSubDelim(b)) {
+			badCount += 1
+		}
+		i += 1
+	}
+	if !isV6 && badCount == 0 { return host }
+	let bracketLen: I64 = if isV6 { 2 } else { 0 }
+	let sb = StringBuilder.WithCapacity(n + badCount * 2 + bracketLen)
+	if isV6 {
+		sb.AppendByte(b'[')
+	}
+	i = 0
+	for i < n {
+		let b = host.ByteAt(i)
+		if isV6 && b == b':' {
+			sb.AppendByte(b':')
+		} else if IsUnreserved(b) || IsSubDelim(b) {
+			sb.AppendByte(b)
+		} else {
+			AppendPctHex(sb, b)
+		}
+		i += 1
+	}
+	if isV6 {
+		sb.AppendByte(b']')
+	}
+	sb.Build()
+}

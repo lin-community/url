@@ -1,0 +1,154 @@
+// Multi-value query string and `application/x-www-form-urlencoded` map and parser.
+
+/// Multi-value key-value map for URL query parameters and `application/x-www-form-urlencoded` payloads.
+pub struct Values {
+	pub entries: Map[String, List[String]]
+}
+
+def Values {
+	/// Creates an empty `Values` map.
+	pub fun New() -> Values {
+		Values{ entries: Map[String, List[String]].WithCapacity(8) }
+	}
+
+	/// Returns the first value associated with `key`, or `""` if absent.
+
+	pub fun Get(self, key: String) -> String {
+		self.GetOr(key, "")
+	}
+
+	/// Returns the first value associated with `key`, or `fallback` if absent.
+
+	pub fun GetOr(self, key: String, fallback: String) -> String {
+		match self.entries.Get(key) {
+			.Some(list) => if list.Len() > 0 { list[0] } else { fallback }
+			.None => fallback
+		}
+	}
+
+	/// Returns a fresh list containing all values associated with `key`.
+
+	pub fun GetAll(self, key: String) -> List[String] {
+		match self.entries.Get(key) {
+			.Some(src) => {
+				let copy = List[String].WithCapacity(src.Len())
+				copy.AppendAll(src)
+				copy
+			}
+			.None => []
+		}
+	}
+
+	/// Returns `true` if `key` exists in `self`.
+
+	pub fun Has(self, key: String) -> Bool {
+		self.entries.Has(key)
+	}
+
+	/// Replaces any existing values for `key` with the single value `val`.
+
+	pub fun Set(var self, key: String, val: String) {
+		self.entries.Set(key, [val])
+	}
+
+	/// Appends `val` to the list of values associated with `key`.
+
+	pub fun Add(var self, key: String, val: String) {
+		match self.entries.Get(key) {
+			.Some(list) => list.Push(val)
+			.None => {
+				let list = List[String].WithCapacity(2)
+				list.Push(val)
+				self.entries.Set(key, list)
+			}
+		}
+	}
+
+	/// Removes `key` and all its values, returning `true` if `key` was present.
+
+	pub fun Del(var self, key: String) -> Bool {
+		self.entries.Delete(key)
+	}
+
+	/// Returns all keys sorted lexicographically.
+
+	pub fun Keys(self) -> List[String] {
+		var ks = self.entries.Keys()
+		ks.Sort()
+		ks
+	}
+
+	/// Returns the number of distinct keys.
+
+	pub fun Len(self) -> I64 {
+		self.entries.Len()
+	}
+
+	/// Encodes `self` into deterministic `key=value&...` query/form format sorted by key.
+
+	pub fun Encode(self) -> String {
+		let ks = self.Keys()
+		var cap: I64 = 0
+		for k in ks {
+			cap += k.Len() + 1
+			if let .Some(vs) = self.entries.Get(k) {
+				for v in vs {
+					cap += v.Len() + 2
+				}
+			}
+		}
+		let sb = StringBuilder.WithCapacity(cap)
+		var first = true
+		for k in ks {
+			if let .Some(vs) = self.entries.Get(k) {
+				for v in vs {
+					if !first {
+						sb.AppendByte(b'&')
+					}
+					first = false
+					AppendQueryEscape(sb, k)
+					sb.AppendByte(b'=')
+					AppendQueryEscape(sb, v)
+				}
+			}
+		}
+		sb.Build()
+	}
+}
+
+fun ParsePairs(raw: String) -> Values ! String {
+	let pairCount = CountByte(raw, b'&') + 1
+	let cap = if pairCount > 64 { 64 } else { pairCount }
+	var out = Values{ entries: Map[String, List[String]].WithCapacity(cap) }
+	var pos = 0
+	for pos <= raw.Len() {
+		var amp = pos
+		for amp < raw.Len() && raw.ByteAt(amp) != b'&' {
+			amp += 1
+		}
+		let part = raw[pos..amp]
+		pos = amp + 1
+		if part.Len() == 0 { continue }
+		let eq = IndexOfByte(part, b'=')
+		if eq < 0 {
+			let k = try QueryUnescape(part)
+			out.Add(k, "")
+		} else {
+			let k = try QueryUnescape(part[0..eq])
+			let v = try QueryUnescape(part[eq + 1..part.Len()])
+			out.Add(k, v)
+		}
+	}
+	.Ok(out)
+}
+
+/// Parses a URL query string (with or without a leading `'?'`) into `Values`.
+pub fun ParseQuery(query: String) -> Values ! String {
+	let q = if query.StartsWith("?") { query[1..query.Len()] } else { query }
+	ParsePairs(q)
+}
+
+/// Parses an `application/x-www-form-urlencoded` body into `Values`.
+pub fun ParseForm(body: String) -> Values ! String {
+	ParsePairs(body)
+}

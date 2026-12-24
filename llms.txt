@@ -19,6 +19,18 @@ Pure-Lin RFC 3986 URL, query string, percent-encoding, and `application/x-www-fo
 - `pub fun QueryUnescape(s: String) -> Result[String,String]` — Unescapes a query or form-encoded string (`'+'` becomes `' '` and `%XX` becomes the corresponding byte).
 - `pub fun PathEscape(s: String) -> String` — Escapes a single URL path segment (`'/'`, `'?'`, `'#'`, `':'`, `' '` and non-ASCII bytes are percent-encoded).
 - `pub fun PathUnescape(s: String) -> Result[String,String]` — Unescapes a percent-encoded path or URI component (`'+'` is preserved literally).
+- `pub fun CleanPath(path: String) -> String` — Removes `.` and `..` dot-segments from a URL path according to RFC 3986 §5.2.4.
+- `pub struct Url { pub scheme: String pub opaque: String pub hasAuthority: Bool pub hasUser: Bool pub hasPassword: Bool pub username: String pub password: String pub host: String pub port: String pub path: String pub rawPath: String pub rawQuery: String pub fragment: String }` — Parsed RFC 3986 URL / URI reference.
+- `pub fun Parse(raw: String) -> Result[Url,String]` — Parses an absolute or relative RFC 3986 URL / URI reference.
+- `pub fun Url.IsAbs(self) -> Bool` — Returns `true` if the URL specifies a scheme (e.g. `https`).
+- `pub fun Url.HostPort(self) -> String` — Formats the host and optional port (`example.com:8080` or `[::1]:8080`).
+- `pub fun Url.EffectivePort(self) -> I64` — Returns the explicit port number, or the standard port for `http`/`ws` (80), `https`/`wss` (443), `ftp` (21), or `0` if unknown.
+- `pub fun Url.Query(self) -> Result[Values,String]` — Parses `self.rawQuery` into `Values`.
+- `pub fun Url.WithQuery(self, vals: Values) -> Url` — Returns a copy of `self` with `rawQuery` set to `vals.Encode()`.
+- `pub fun Url.RequestUri(self) -> String` — Returns the encoded `path[?query]` suitable for an HTTP request line (defaults empty path to `"/"`).
+- `pub fun Url.JoinPath(self, segments: List[String]) -> Url` — Appends one or more path segments to `self.path`, cleaning `.` and `..` segments.
+- `pub fun Url.Resolve(self, refUrl: Url) -> Url` — Resolves a relative or absolute reference `refUrl` against base URL `self` per RFC 3986 §5.2.
+- `pub fun Url.ToString(self) -> String` — Serializes `self` back into a valid RFC 3986 URL string.
 - `pub struct Values { pub entries: Map[String,List[String]] }` — Multi-value key-value map for URL query parameters and `application/x-www-form-urlencoded` payloads.
 - `pub fun Values.New() -> Values` — Creates an empty `Values` map.
 - `pub fun Values.Get(self, key: String) -> String` — Returns the first value associated with `key`, or `""` if absent.
@@ -33,16 +45,4 @@ Pure-Lin RFC 3986 URL, query string, percent-encoding, and `application/x-www-fo
 - `pub fun Values.Encode(self) -> String` — Encodes `self` into deterministic `key=value&...` query/form format sorted by key.
 - `pub fun ParseQuery(query: String) -> Result[Values,String]` — Parses a URL query string (with or without a leading `'?'`) into `Values`.
 - `pub fun ParseForm(body: String) -> Result[Values,String]` — Parses an `application/x-www-form-urlencoded` body into `Values`.
-- `pub fun CleanPath(path: String) -> String` — Removes `.` and `..` dot-segments from a URL path according to RFC 3986 §5.2.4.
-- `pub struct Url { pub scheme: String pub opaque: String pub hasAuthority: Bool pub hasUser: Bool pub hasPassword: Bool pub username: String pub password: String pub host: String pub port: String pub path: String pub rawPath: String pub rawQuery: String pub fragment: String }` — Parsed RFC 3986 URL / URI reference.
-- `pub fun Parse(raw: String) -> Result[Url,String]` — Parses an absolute or relative RFC 3986 URL / URI reference.
-- `pub fun Url.IsAbs(self) -> Bool` — Returns `true` if the URL specifies a scheme (e.g. `https`).
-- `pub fun Url.HostPort(self) -> String` — Formats the host and optional port (`example.com:8080` or `[::1]:8080`).
-- `pub fun Url.EffectivePort(self) -> I64` — Returns the explicit port number, or the standard port for `http`/`ws` (80), `https`/`wss` (443), `ftp` (21), or `0` if unknown.
-- `pub fun Url.Query(self) -> Result[Values,String]` — Parses `self.rawQuery` into `Values`.
-- `pub fun Url.WithQuery(self, vals: Values) -> Url` — Returns a copy of `self` with `rawQuery` set to `vals.Encode()`.
-- `pub fun Url.RequestUri(self) -> String` — Returns the encoded `path[?query]` suitable for an HTTP request line (defaults empty path to `"/"`).
-- `pub fun Url.JoinPath(self, segments: List[String]) -> Url` — Appends one or more path segments to `self.path`, cleaning `.` and `..` segments.
-- `pub fun Url.Resolve(self, refUrl: Url) -> Url` — Resolves a relative or absolute reference `refUrl` against base URL `self` per RFC 3986 §5.2.
-- `pub fun Url.ToString(self) -> String` — Serializes `self` back into a valid RFC 3986 URL string.
 
