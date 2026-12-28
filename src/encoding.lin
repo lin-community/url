@@ -6,21 +6,27 @@ import std.strings
 const HEX_UPPER: String = "0123456789ABCDEF"
 
 fun HexVal(b: U8) -> I64 {
-	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
-	if b >= b'a' && b <= b'f' { return 10 + (b - b'a') as I64 }
-	if b >= b'A' && b <= b'F' { return 10 + (b - b'A') as I64 }
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return 10 + (b - b'a') as I64
+	}
+	if b >= b'A' && b <= b'F' {
+		return 10 + (b - b'A') as I64
+	}
 	-1
 }
 
 fun AppendPctHex(sb: StringBuilder, b: U8) {
 	let v = b as I64
 	sb.AppendByte(b'%')
-	sb.AppendByte(HEX_UPPER.ByteAt(v >> 4 & 15))
+	sb.AppendByte(HEX_UPPER.ByteAt((v >> 4) & 15))
 	sb.AppendByte(HEX_UPPER.ByteAt(v & 15))
 }
 
 fun IsAlpha(b: U8) -> Bool {
-	b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z'
+	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
 }
 
 fun IsDigit(b: U8) -> Bool {
@@ -32,7 +38,8 @@ fun IsUnreserved(b: U8) -> Bool {
 }
 
 fun IsSubDelim(b: U8) -> Bool {
-	b == b'!' || b == b'$' || b == b'&' || b == b'\'' || b == b'(' || b == b')' || b == b'*' || b == b'+' || b == b',' || b == b';' || b == b'='
+	b == b'!' || b == b'$' || b == b'&' || b == b'\'' || b == b'(' || b == b')' || b == b'*' ||
+		b == b'+' || b == b',' || b == b';' || b == b'='
 }
 
 fun IsSegmentSafe(b: U8) -> Bool {
@@ -54,7 +61,9 @@ fun IsFragmentSafe(b: U8) -> Bool {
 fun IndexOfByte(s: String, target: U8) -> I64 {
 	var i = 0
 	for i < s.Len() {
-		if s.ByteAt(i) == target { return i }
+		if s.ByteAt(i) == target {
+			return i
+		}
 		i += 1
 	}
 	-1
@@ -63,7 +72,9 @@ fun IndexOfByte(s: String, target: U8) -> I64 {
 fun LastIndexOfByte(s: String, target: U8) -> I64 {
 	var i = s.Len() - 1
 	for i >= 0 {
-		if s.ByteAt(i) == target { return i }
+		if s.ByteAt(i) == target {
+			return i
+		}
 		i -= 1
 	}
 	-1
@@ -83,17 +94,23 @@ fun CountByte(s: String, target: U8) -> I64 {
 
 fun StartsWithAt(s: String, pos: I64, prefix: String) -> Bool {
 	let plen = prefix.Len()
-	if pos < 0 || pos + plen > s.Len() { return false }
+	if pos < 0 || pos + plen > s.Len() {
+		return false
+	}
 	var j = 0
 	for j < plen {
-		if s.ByteAt(pos + j) != prefix.ByteAt(j) { return false }
+		if s.ByteAt(pos + j) != prefix.ByteAt(j) {
+			return false
+		}
 		j += 1
 	}
 	true
 }
 
 fun EqualsRange(s: String, start: I64, end: I64, expected: String) -> Bool {
-	if end - start != expected.Len() { return false }
+	if end - start != expected.Len() {
+		return false
+	}
 	return StartsWithAt(s, start, expected)
 }
 
@@ -102,7 +119,9 @@ fun AsciiToLowerNeeded(s: String) -> String {
 	var i = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		if b >= b'A' && b <= b'Z' { return s.ToAsciiLower() }
+		if b >= b'A' && b <= b'Z' {
+			return s.ToAsciiLower()
+		}
 		i += 1
 	}
 	s
@@ -119,7 +138,9 @@ fun EscapeBy(s: String, isSafe: (U8) -> Bool) -> String {
 		}
 		i += 1
 	}
-	if badCount == 0 { return s }
+	if badCount == 0 {
+		return s
+	}
 	let sb = StringBuilder.WithCapacity(n + badCount * 2)
 	i = 0
 	for i < n {
@@ -156,7 +177,9 @@ pub fun QueryEscape(s: String) -> String {
 	var i = 0
 	for i < n {
 		let b = s.ByteAt(i)
-		if b == b' ' || !IsUnreserved(b) { return encoding.FormUrlEncode(s.Bytes()) }
+		if b == b' ' || !IsUnreserved(b) {
+			return encoding.FormUrlEncode(s.Bytes())
+		}
 		i += 1
 	}
 	s
@@ -168,12 +191,20 @@ fun UnescapeInternal(s: String, plusAsSpace: Bool) -> String ! UrlError {
 	var scan = 0
 	for scan < n {
 		let b = s.ByteAt(scan)
-		if b == b'%' || plusAsSpace && b == b'+' { break }
+		if b == b'%' || (plusAsSpace && b == b'+') {
+			break
+		}
 		scan += 1
 	}
-	if scan == n { return .Ok(s) }
+	if scan == n {
+		return .Ok(s)
+	}
 
-	let res = if plusAsSpace { encoding.FormUrlDecode(s) } else { encoding.UrlDecode(s) }
+	let res = if plusAsSpace {
+		encoding.FormUrlDecode(s)
+	} else {
+		encoding.UrlDecode(s)
+	}
 	match res {
 		.Ok(decoded) => .Ok(String.FromBytes(decoded.AsSlice()))
 		.Err(e) => .Err(UrlError.New(.InvalidEncoding, e.ToString()))
@@ -204,12 +235,14 @@ fun EscapeFullPath(p: String, allowLeadingColon: Bool) -> String {
 		let b = p.ByteAt(i)
 		if b == b'/' {
 			seenSlash = true
-		} else if b == b':' && !allowLeadingColon && !seenSlash || !IsFullPathSafe(b) {
+		} else if (b == b':' && !allowLeadingColon && !seenSlash) || !IsFullPathSafe(b) {
 			badCount += 1
 		}
 		i += 1
 	}
-	if badCount == 0 { return p }
+	if badCount == 0 {
+		return p
+	}
 
 	let sb = StringBuilder.WithCapacity(n + badCount * 2)
 	seenSlash = false
@@ -255,7 +288,9 @@ fun EscapeHost(host: String) -> String {
 		}
 		i += 1
 	}
-	if !isV6 && badCount == 0 { return host }
+	if !isV6 && badCount == 0 {
+		return host
+	}
 	let bracketLen: I64 = if isV6 { 2 } else { 0 }
 	let sb = StringBuilder.WithCapacity(n + badCount * 2 + bracketLen)
 	if isV6 {

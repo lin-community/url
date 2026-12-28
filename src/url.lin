@@ -23,7 +23,9 @@ fun ValidateHost(host: String, isIpv6: Bool) -> Unit ! UrlError {
 	var i = 0
 	for i < host.Len() {
 		let b = host.ByteAt(i)
-		if b < 0x20 as U8 || b == 0x7F as U8 || b == b' ' || b == b'/' || b == b'\\' || b == b'?' || b == b'#' || b == b'@' || b == b'"' || b == b'<' || b == b'>' || b == b'[' || b == b']' || !isIpv6 && b == b':' {
+		if b < 0x20 as U8 || b == 0x7F as U8 || b == b' ' || b == b'/' || b == b'\\' ||
+				b == b'?' || b == b'#' || b == b'@' || b == b'"' || b == b'<' || b == b'>' ||
+				b == b'[' || b == b']' || (!isIpv6 && b == b':') {
 			return .Err(UrlError.New(.InvalidHost, "invalid character in host"))
 		}
 		i += 1
@@ -44,12 +46,16 @@ fun ValidateUserinfo(userinfo: String) -> Unit ! UrlError {
 }
 
 fun ValidatePort(port: String) -> I64 ! UrlError {
-	if port.Len() == 0 { return .Ok(0) }
+	if port.Len() == 0 {
+		return .Ok(0)
+	}
 	var acc: I64 = 0
 	var i = 0
 	for i < port.Len() {
 		let b = port.ByteAt(i)
-		if !IsDigit(b) { return .Err(UrlError.New(.InvalidPort, "non-numeric port")) }
+		if !IsDigit(b) {
+			return .Err(UrlError.New(.InvalidPort, "non-numeric port"))
+		}
 		acc = acc * 10 + (b - b'0') as I64
 		if acc > 65535 {
 			return .Err(UrlError.New(.InvalidPort, "port out of range (1..65535)"))
@@ -74,7 +80,9 @@ fun ExtractScheme(s: String) -> struct(String, String) ! UrlError {
 			return .Ok(.(scheme, s[i + 1..s.Len()]))
 		}
 		if i == 0 {
-			if !IsAlpha(b) { return .Ok(.("", s)) }
+			if !IsAlpha(b) {
+				return .Ok(.("", s))
+			}
 		} else {
 			if !IsAlpha(b) && !IsDigit(b) && b != b'+' && b != b'-' && b != b'.' {
 				return .Ok(.("", s))
@@ -95,7 +103,9 @@ pub fun Parse(raw: String) -> Url ! UrlError {
 		}
 		ci += 1
 	}
-	if raw == "*" { return .Ok(Url{ path: "*" }) }
+	if raw == "*" {
+		return .Ok(Url{ path: "*" })
+	}
 
 	var rest = raw
 	var fragment = ""
@@ -130,11 +140,19 @@ pub fun Parse(raw: String) -> Url ! UrlError {
 	if rest.StartsWith("//") {
 		let afterSlashes = rest[2..rest.Len()]
 		let slashIdx = IndexOfByte(afterSlashes, b'/')
-		let authority = if slashIdx >= 0 { afterSlashes[0..slashIdx] } else { afterSlashes }
+		let authority = if slashIdx >= 0 {
+			afterSlashes[0..slashIdx]
+		} else {
+			afterSlashes
+		}
 		if IndexOfByte(authority, b' ') >= 0 {
 			return .Err(UrlError.New(.InvalidInput, "invalid space in authority"))
 		}
-		let rawPath = if slashIdx >= 0 { afterSlashes[slashIdx..afterSlashes.Len()] } else { "" }
+		let rawPath = if slashIdx >= 0 {
+			afterSlashes[slashIdx..afterSlashes.Len()]
+		} else {
+			""
+		}
 
 		var hasUser = false
 		var hasPassword = false
@@ -249,8 +267,14 @@ def Url {
 	/// Formats the host and optional port (`example.com:8080` or `[::1]:8080`).
 
 	pub fun HostPort(self) -> String {
-		if self.host == "" && self.port == "" { return "" }
-		let h = if IndexOfByte(self.host, b':') >= 0 { "[" + self.host + "]" } else { self.host }
+		if self.host == "" && self.port == "" {
+			return ""
+		}
+		let h = if IndexOfByte(self.host, b':') >= 0 {
+			"[" + self.host + "]"
+		} else {
+			self.host
+		}
 		if self.port != "" {
 			h + ":" + self.port
 		} else {
@@ -266,9 +290,15 @@ def Url {
 				return p
 			}
 		}
-		if self.scheme == "http" || self.scheme == "ws" { return 80 }
-		if self.scheme == "https" || self.scheme == "wss" { return 443 }
-		if self.scheme == "ftp" { return 21 }
+		if self.scheme == "http" || self.scheme == "ws" {
+			return 80
+		}
+		if self.scheme == "https" || self.scheme == "wss" {
+			return 443
+		}
+		if self.scheme == "ftp" {
+			return 21
+		}
 		0
 	}
 
@@ -290,18 +320,26 @@ def Url {
 
 	pub fun RequestUri(self) -> String {
 		if self.opaque != "" {
-			if self.rawQuery == "" { return self.opaque }
+			if self.rawQuery == "" {
+				return self.opaque
+			}
 			let sb = StringBuilder.WithCapacity(self.opaque.Len() + 1 + self.rawQuery.Len())
 			sb.Append(self.opaque)
 			sb.AppendByte(b'?')
 			sb.Append(self.rawQuery)
 			return sb.Build()
 		}
-		var ep = if self.rawPath != "" && RawPathMatchesPath(self.rawPath, self.path) { SanitizeRawPath(self.rawPath) } else { EscapeFullPath(self.path, true) }
+		var ep = if self.rawPath != "" && RawPathMatchesPath(self.rawPath, self.path) {
+			SanitizeRawPath(self.rawPath)
+		} else {
+			EscapeFullPath(self.path, true)
+		}
 		if ep == "" {
 			ep = "/"
 		}
-		if self.rawQuery == "" { return ep }
+		if self.rawQuery == "" {
+			return ep
+		}
 		let sb = StringBuilder.WithCapacity(ep.Len() + 1 + self.rawQuery.Len())
 		sb.Append(ep)
 		sb.AppendByte(b'?')
@@ -313,7 +351,9 @@ def Url {
 
 	pub fun JoinPath(self, segments: List[String]) -> Url {
 		var next = self
-		if segments.Len() == 0 { return next }
+		if segments.Len() == 0 {
+			return next
+		}
 		var endsWithSlash = self.path.Len() > 0 && self.path.ByteAt(self.path.Len() - 1) == b'/'
 		var cap = self.path.Len()
 		for seg in segments {
@@ -322,7 +362,9 @@ def Url {
 		let sb = StringBuilder.WithCapacity(cap)
 		sb.Append(self.path)
 		for seg in segments {
-			if seg == "" { continue }
+			if seg == "" {
+				continue
+			}
 			let segStartsSlash = seg.StartsWith("/")
 			if !segStartsSlash && (sb.Len() == 0 || !endsWithSlash) {
 				sb.AppendByte(b'/')
@@ -369,7 +411,11 @@ def Url {
 			out.port = refUrl.port
 			let cleaned = CleanPath(refUrl.path)
 			out.path = cleaned
-			out.rawPath = if cleaned == refUrl.path { refUrl.rawPath } else { "" }
+			out.rawPath = if cleaned == refUrl.path {
+				refUrl.rawPath
+			} else {
+				""
+			}
 			out.rawQuery = refUrl.rawQuery
 			return out
 		}
@@ -383,12 +429,20 @@ def Url {
 		if refUrl.path == "" {
 			out.path = self.path
 			out.rawPath = self.rawPath
-			out.rawQuery = if refUrl.rawQuery != "" { refUrl.rawQuery } else { self.rawQuery }
+			out.rawQuery = if refUrl.rawQuery != "" {
+				refUrl.rawQuery
+			} else {
+				self.rawQuery
+			}
 		} else {
 			if refUrl.path.StartsWith("/") {
 				let cleaned = CleanPath(refUrl.path)
 				out.path = cleaned
-				out.rawPath = if cleaned == refUrl.path { refUrl.rawPath } else { "" }
+				out.rawPath = if cleaned == refUrl.path {
+					refUrl.rawPath
+				} else {
+					""
+				}
 			} else {
 				out.path = CleanPath(MergePaths(self, refUrl.path))
 				out.rawPath = ""
@@ -404,7 +458,9 @@ def Url {
 		if self.path == "*" && self.scheme == "" && self.host == "" && self.rawQuery == "" && self.fragment == "" {
 			return "*"
 		}
-		var cap = self.scheme.Len() + self.opaque.Len() + self.username.Len() + self.password.Len() + self.host.Len() + self.port.Len() + self.path.Len() + self.rawPath.Len() + self.rawQuery.Len() + self.fragment.Len() + 12
+		let cap = self.scheme.Len() + self.opaque.Len() + self.username.Len() + self.password.Len() +
+			self.host.Len() + self.port.Len() + self.path.Len() + self.rawPath.Len() +
+			self.rawQuery.Len() + self.fragment.Len() + 12
 		let sb = StringBuilder.WithCapacity(cap)
 		if self.scheme != "" {
 			sb.Append(AsciiToLowerNeeded(self.scheme))

@@ -2,7 +2,9 @@
 
 /// Removes `.` and `..` dot-segments from a URL path according to RFC 3986 §5.2.4.
 pub fun CleanPath(path: String) -> String {
-	if path == "" { return "" }
+	if path == "" {
+		return ""
+	}
 	let n = path.Len()
 	var pos: I64 = 0
 	let out = List[String].WithCapacity(CountByte(path, b'/') + 2)
@@ -84,7 +86,9 @@ fun SanitizeRawPath(raw: String) -> String {
 			i += 1
 		}
 	}
-	if outLen == n { return raw }
+	if outLen == n {
+		return raw
+	}
 	let sb = StringBuilder.WithCapacity(outLen)
 	i = 0
 	for i < n {
@@ -107,8 +111,12 @@ fun SanitizeRawPath(raw: String) -> String {
 
 /// Returns `true` when `rawPath` still decodes to the current `path` value.
 fun RawPathMatchesPath(rawPath: String, path: String) -> Bool {
-	if rawPath == "" { return false }
-	if rawPath == path { return true }
+	if rawPath == "" {
+		return false
+	}
+	if rawPath == path {
+		return true
+	}
 	match PathUnescape(rawPath) {
 		.Ok(decoded) => decoded == path
 		.Err(_) => false
@@ -120,6 +128,8 @@ fun MergePaths(base: Url, relPath: String) -> String {
 		return "/" + relPath
 	}
 	let slash = LastIndexOfByte(base.path, b'/')
-	if slash < 0 { return relPath }
+	if slash < 0 {
+		return relPath
+	}
 	base.path[0..slash + 1] + relPath
 }

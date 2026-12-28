@@ -73,7 +73,7 @@ def Values {
 	/// Returns all keys sorted lexicographically.
 
 	pub fun Keys(self) -> List[String] {
-		var ks = self.entries.Keys()
+		let ks = self.entries.Keys()
 		ks.Sort()
 		ks
 	}
@@ -128,7 +128,9 @@ fun ParsePairs(raw: String) -> Values ! UrlError {
 		}
 		let part = raw[pos..amp]
 		pos = amp + 1
-		if part.Len() == 0 { continue }
+		if part.Len() == 0 {
+			continue
+		}
 		let eq = IndexOfByte(part, b'=')
 		if eq < 0 {
 			let k = try QueryUnescape(part)
@@ -144,7 +146,11 @@ fun ParsePairs(raw: String) -> Values ! UrlError {
 
 /// Parses a URL query string (with or without a leading `'?'`) into `Values`.
 pub fun ParseQuery(query: String) -> Values ! UrlError {
-	let q = if query.StartsWith("?") { query[1..query.Len()] } else { query }
+	let q = if query.StartsWith("?") {
+		query[1..query.Len()]
+	} else {
+		query
+	}
 	ParsePairs(q)
 }
 
