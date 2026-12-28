@@ -1,57 +1,96 @@
 // RFC 3986 §5.2.4 dot-segment cleaning, raw path sanitization, and path merging.
 
+@NoGC
+fun NeedsCleanPath(path: String) -> Bool {
+	let n = path.Len()
+	if n == 0 {
+		return false
+	}
+	fixed (path) {
+		// SAFETY: path is pinned via fixed; i stays in [0, n) and rem = n - i.
+		unsafe {
+			let sp = path.AsPtr()
+			if *sp == b'.' {
+				return true
+			}
+			var i = 0
+			for i < n {
+				if *(sp + i) == b'.' && (i == 0 || *(sp + i - 1) == b'/') {
+					let rem = n - i
+					if rem == 1 || *(sp + i + 1) == b'/' {
+						return true
+					}
+					if *(sp + i + 1) == b'.' && (rem == 2 || *(sp + i + 2) == b'/') {
+						return true
+					}
+				}
+				i += 1
+			}
+		}
+	}
+	false
+}
+
 /// Removes `.` and `..` dot-segments from a URL path according to RFC 3986 §5.2.4.
 pub fun CleanPath(path: String) -> String {
-	if path == "" {
-		return ""
+	if path == "" || !NeedsCleanPath(path) {
+		return path
 	}
 	let n = path.Len()
 	var pos: I64 = 0
 	let out = List[String].WithCapacity(CountByte(path, b'/') + 2)
 	for pos < n {
-		// A. Remove leading `../` or `./`
-		if StartsWithAt(path, pos, "../") {
-			pos += 3
-			continue
-		}
-		if StartsWithAt(path, pos, "./") {
-			pos += 2
-			continue
-		}
-		// B. Replace leading `/./` or `/.` with `/`
-		if StartsWithAt(path, pos, "/./") {
-			pos += 2
-			continue
-		}
-		if EqualsRange(path, pos, n, "/.") {
-			out.Push("/")
-			pos = n
-			break
-		}
-		// C. Replace leading `/../` or `/..` with `/` and pop last output segment
-		if StartsWithAt(path, pos, "/../") {
-			pos += 3
-			if out.Len() > 0 {
-				_ = out.Pop()
+		let rem = n - pos
+		let b0 = path.ByteAt(pos)
+		if b0 == b'.' {
+			// A. Remove leading `../` or `./`
+			if rem >= 3 && path.ByteAt(pos + 1) == b'.' && path.ByteAt(pos + 2) == b'/' {
+				pos += 3
+				continue
 			}
-			continue
-		}
-		if EqualsRange(path, pos, n, "/..") {
-			if out.Len() > 0 {
-				_ = out.Pop()
+			if rem >= 2 && path.ByteAt(pos + 1) == b'/' {
+				pos += 2
+				continue
 			}
-			out.Push("/")
-			pos = n
-			break
-		}
-		// D. Remove standalone `.` or `..`
-		if EqualsRange(path, pos, n, ".") || EqualsRange(path, pos, n, "..") {
-			pos = n
-			break
+			// D. Remove standalone `.` or `..`
+			if rem == 1 || (rem == 2 && path.ByteAt(pos + 1) == b'.') {
+				pos = n
+				break
+			}
+		} else if b0 == b'/' && rem >= 2 && path.ByteAt(pos + 1) == b'.' {
+			// B. Replace leading `/./` or `/.` with `/`
+			if rem == 2 {
+				out.Push("/")
+				pos = n
+				break
+			}
+			let b2 = path.ByteAt(pos + 2)
+			if b2 == b'/' {
+				pos += 2
+				continue
+			}
+			// C. Replace leading `/../` or `/..` with `/` and pop last output segment
+			if b2 == b'.' {
+				if rem == 3 {
+					if out.Len() > 0 {
+						_ = out.Pop()
+					}
+					out.Push("/")
+					pos = n
+					break
+				}
+				if path.ByteAt(pos + 3) == b'/' {
+					pos += 3
+					if out.Len() > 0 {
+						_ = out.Pop()
+					}
+					continue
+				}
+			}
 		}
 		// E. Move first path segment (including any initial `/`) to output
 		var start = pos
-		if path.ByteAt(pos) == b'/' {
+		if b0 == b'/' {
 			start = pos + 1
 		}
 		var slash = start

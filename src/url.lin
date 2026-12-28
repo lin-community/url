@@ -93,15 +93,29 @@ fun ExtractScheme(s: String) -> struct(String, String) ! UrlError {
 	.Ok(.("", s))
 }
 
+@NoGC
+fun HasCtrlChar(raw: String) -> Bool {
+	let n = raw.Len()
+	fixed (raw) {
+		unsafe {
+			let rp = raw.AsPtr()
+			var i = 0
+			for i < n {
+				let c = *(rp + i)
+				if c < 0x20 as U8 || c == 0x7F as U8 {
+					return true
+				}
+				i += 1
+			}
+		}
+	}
+	false
+}
+
 /// Parses an absolute or relative RFC 3986 URL / URI reference.
 pub fun Parse(raw: String) -> Url ! UrlError {
-	var ci = 0
-	for ci < raw.Len() {
-		let c = raw.ByteAt(ci)
-		if c < 0x20 as U8 || c == 0x7F as U8 {
-			return .Err(UrlError.New(.InvalidInput, "invalid control character in URL"))
-		}
-		ci += 1
+	if HasCtrlChar(raw) {
+		return .Err(UrlError.New(.InvalidInput, "invalid control character in URL"))
 	}
 	if raw == "*" {
 		return .Ok(Url{ path: "*" })

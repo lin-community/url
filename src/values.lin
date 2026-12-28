@@ -87,7 +87,10 @@ def Values {
 	/// Encodes `self` into deterministic `key=value&...` query/form format sorted by key.
 
 	pub fun Encode(self) -> String {
-		let ks = self.Keys()
+		let ks = self.entries.Keys()
+		if ks.Len() > 1 {
+			ks.Sort()
+		}
 		var cap: I64 = 0
 		for k in ks {
 			cap += k.Len() + 1
@@ -117,29 +120,42 @@ def Values {
 }
 
 fun ParsePairs(raw: String) -> Values ! UrlError {
+	let n = raw.Len()
 	let pairCount = CountByte(raw, b'&') + 1
 	let cap = if pairCount > 64 { 64 } else { pairCount }
 	var out = Values{ entries: Map[String, List[String]].WithCapacity(cap) }
 	var pos = 0
-	for pos <= raw.Len() {
+	for pos <= n {
 		var amp = pos
-		for amp < raw.Len() && raw.ByteAt(amp) != b'&' {
-			amp += 1
+		var eq: I64 = -1
+		fixed (raw) {
+			unsafe {
+				let rp = raw.AsPtr()
+				for amp < n {
+					let b = *(rp + amp)
+					if b == b'&' {
+						break
+					}
+					if b == b'=' && eq < 0 {
+						eq = amp
+					}
+					amp += 1
+				}
+			}
 		}
-		let part = raw[pos..amp]
-		pos = amp + 1
-		if part.Len() == 0 {
+		if amp == pos {
+			pos = amp + 1
 			continue
 		}
-		let eq = IndexOfByte(part, b'=')
 		if eq < 0 {
-			let k = try QueryUnescape(part)
+			let k = try QueryUnescape(raw[pos..amp])
 			out.Add(k, "")
 		} else {
-			let k = try QueryUnescape(part[0..eq])
-			let v = try QueryUnescape(part[eq + 1..part.Len()])
+			let k = try QueryUnescape(raw[pos..eq])
+			let v = try QueryUnescape(raw[eq + 1..amp])
 			out.Add(k, v)
 		}
+		pos = amp + 1
 	}
 	.Ok(out)
 }

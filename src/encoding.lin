@@ -5,6 +5,62 @@ import std.strings
 
 const HEX_UPPER: String = "0123456789ABCDEF"
 
+// Bit flags for `.rodata` RFC 3986 ASCII byte classification LUT.
+const CLS_ALPHA: U8 = 1u8
+const CLS_DIGIT: U8 = 2u8
+const CLS_UNRESERVED: U8 = 4u8
+const CLS_SUBDELIM: U8 = 8u8
+const CLS_SEGMENT: U8 = 16u8
+const CLS_FULLPATH: U8 = 32u8
+const CLS_USERINFO: U8 = 64u8
+const CLS_FRAGMENT: U8 = 128u8
+
+// 0x00..0x7F classification table stored in `.rodata` (no stack copy per call).
+const URL_ASCII_CLS: Slice[U8] = [
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 248u8, 0u8, 0u8, 248u8,
+	0u8, 248u8, 248u8, 248u8, 248u8, 248u8, 248u8, 248u8, 244u8, 244u8, 160u8, 246u8, 246u8, 246u8,
+	246u8, 246u8, 246u8, 246u8, 246u8, 246u8, 246u8, 160u8, 248u8, 0u8, 248u8, 0u8, 128u8, 176u8,
+	245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8,
+	245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 0u8,
+	0u8, 0u8, 0u8, 244u8, 0u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8,
+	245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8, 245u8,
+	245u8, 245u8, 245u8, 0u8, 0u8, 0u8, 244u8, 0u8,
+]
+
+// ' '
+// '!' subdelim
+// '$' subdelim
+// '&' subdelim
+// '\'' subdelim
+// '(' subdelim
+// ')' subdelim
+// '*' subdelim
+// '+' subdelim
+// ',' subdelim
+// '-' unreserved
+// '.' unreserved
+// '/' fullpath+fragment
+// '0'..'9'
+// ':' fullpath+fragment
+// ';' subdelim
+// '=' subdelim
+// '?' fragment
+// '@' segment+fullpath+fragment
+// A-M
+// N-Z
+// '_' unreserved
+// a-m
+// n-z
+// '~' unreserved
+
+@Inline
+@NoGC
+fun HasClass(b: U8, mask: U8) -> Bool {
+	b < 0x80u8 && (URL_ASCII_CLS[b as I64] & mask) != 0u8
+}
+
+@NoGC
 fun HexVal(b: U8) -> I64 {
 	if b >= b'0' && b <= b'9' {
 		return (b - b'0') as I64
@@ -25,76 +81,116 @@ fun AppendPctHex(sb: StringBuilder, b: U8) {
 	sb.AppendByte(HEX_UPPER.ByteAt(v & 15))
 }
 
+@Inline
+@NoGC
 fun IsAlpha(b: U8) -> Bool {
-	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+	HasClass(b, CLS_ALPHA)
 }
 
+@Inline
+@NoGC
 fun IsDigit(b: U8) -> Bool {
-	b >= b'0' && b <= b'9'
+	HasClass(b, CLS_DIGIT)
 }
 
+@Inline
+@NoGC
 fun IsUnreserved(b: U8) -> Bool {
-	IsAlpha(b) || IsDigit(b) || b == b'-' || b == b'_' || b == b'.' || b == b'~'
+	HasClass(b, CLS_UNRESERVED)
 }
 
+@Inline
+@NoGC
 fun IsSubDelim(b: U8) -> Bool {
-	b == b'!' || b == b'$' || b == b'&' || b == b'\'' || b == b'(' || b == b')' || b == b'*' ||
-		b == b'+' || b == b',' || b == b';' || b == b'='
+	HasClass(b, CLS_SUBDELIM)
 }
 
+@Inline
+@NoGC
 fun IsSegmentSafe(b: U8) -> Bool {
-	IsUnreserved(b) || IsSubDelim(b) || b == b'@'
+	HasClass(b, CLS_SEGMENT)
 }
 
+@Inline
+@NoGC
 fun IsFullPathSafe(b: U8) -> Bool {
-	IsSegmentSafe(b) || b == b'/' || b == b':'
+	HasClass(b, CLS_FULLPATH)
 }
 
+@Inline
+@NoGC
 fun IsUserinfoSafe(b: U8) -> Bool {
-	IsUnreserved(b) || IsSubDelim(b)
+	HasClass(b, CLS_USERINFO)
 }
 
+@Inline
+@NoGC
 fun IsFragmentSafe(b: U8) -> Bool {
-	IsFullPathSafe(b) || b == b'?'
+	HasClass(b, CLS_FRAGMENT)
 }
 
+@NoGC
 fun IndexOfByte(s: String, target: U8) -> I64 {
-	var i = 0
-	for i < s.Len() {
-		if s.ByteAt(i) == target {
-			return i
+	let n = s.Len()
+	fixed (s) {
+		// SAFETY: s is pinned via fixed; i stays in [0, n).
+		unsafe {
+			let sp = s.AsPtr()
+			var i = 0
+			for i < n {
+				if *(sp + i) == target {
+					return i
+				}
+				i += 1
+			}
 		}
-		i += 1
 	}
 	-1
 }
 
+@NoGC
 fun LastIndexOfByte(s: String, target: U8) -> I64 {
-	var i = s.Len() - 1
-	for i >= 0 {
-		if s.ByteAt(i) == target {
-			return i
+	let n = s.Len()
+	fixed (s) {
+		// SAFETY: s is pinned via fixed; i stays in [0, n).
+		unsafe {
+			let sp = s.AsPtr()
+			var i = n - 1
+			for i >= 0 {
+				if *(sp + i) == target {
+					return i
+				}
+				i -= 1
+			}
 		}
-		i -= 1
 	}
 	-1
 }
 
+@NoGC
 fun CountByte(s: String, target: U8) -> I64 {
+	let n = s.Len()
 	var count: I64 = 0
-	var i = 0
-	for i < s.Len() {
-		if s.ByteAt(i) == target {
-			count += 1
+	fixed (s) {
+		unsafe {
+			let sp = s.AsPtr()
+			var i = 0
+			for i < n {
+				if *(sp + i) == target {
+					count += 1
+				}
+				i += 1
+			}
 		}
-		i += 1
 	}
 	count
 }
 
+@NoGC
 fun StartsWithAt(s: String, pos: I64, prefix: String) -> Bool {
 	let plen = prefix.Len()
-	if pos < 0 || pos + plen > s.Len() {
+	let slen = s.Len()
+	if pos < 0 || plen > slen - pos {
 		return false
 	}
 	var j = 0
@@ -107,6 +203,7 @@ fun StartsWithAt(s: String, pos: I64, prefix: String) -> Bool {
 	true
 }
 
+@NoGC
 fun EqualsRange(s: String, start: I64, end: I64, expected: String) -> Bool {
 	if end - start != expected.Len() {
 		return false
@@ -127,76 +224,104 @@ fun AsciiToLowerNeeded(s: String) -> String {
 	s
 }
 
-/// Escapes `s` using `isSafe`, returning the original string without allocation when all bytes are safe.
-fun EscapeBy(s: String, isSafe: (U8) -> Bool) -> String {
+/// Escapes `s` using `mask` against `URL_ASCII_CLS`, returning `s` without allocation when all bytes are safe.
+fun EscapeByMask(s: String, mask: U8) -> String {
 	let n = s.Len()
 	var badCount: I64 = 0
-	var i = 0
-	for i < n {
-		if !isSafe(s.ByteAt(i)) {
-			badCount += 1
+	fixed (s) {
+		unsafe {
+			let sp = s.AsPtr()
+			var i = 0
+			for i < n {
+				if !HasClass(*(sp + i), mask) {
+					badCount += 1
+				}
+				i += 1
+			}
+			if badCount == 0 {
+				return s
+			}
+			let sb = StringBuilder.WithCapacity(n + badCount * 2)
+			i = 0
+			for i < n {
+				let b = *(sp + i)
+				if HasClass(b, mask) {
+					sb.AppendByte(b)
+				} else {
+					AppendPctHex(sb, b)
+				}
+				i += 1
+			}
+			return sb.Build()
 		}
-		i += 1
 	}
-	if badCount == 0 {
-		return s
-	}
-	let sb = StringBuilder.WithCapacity(n + badCount * 2)
-	i = 0
-	for i < n {
-		let b = s.ByteAt(i)
-		if isSafe(b) {
-			sb.AppendByte(b)
-		} else {
-			AppendPctHex(sb, b)
-		}
-		i += 1
-	}
-	sb.Build()
 }
 
 /// Appends `s` directly to `sb` using query/form percent-encoding without an intermediate escaped string.
 fun AppendQueryEscape(sb: StringBuilder, s: String) {
-	var i = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
-		if b == b' ' {
-			sb.AppendByte(b'+')
-		} else if IsUnreserved(b) {
-			sb.AppendByte(b)
-		} else {
-			AppendPctHex(sb, b)
+	let n = s.Len()
+	fixed (s) {
+		unsafe {
+			let sp = s.AsPtr()
+			var i = 0
+			for i < n {
+				let b = *(sp + i)
+				if b == b' ' {
+					sb.AppendByte(b'+')
+				} else if IsUnreserved(b) {
+					sb.AppendByte(b)
+				} else {
+					AppendPctHex(sb, b)
+				}
+				i += 1
+			}
 		}
-		i += 1
 	}
 }
 
 /// Escapes `s` for safe inclusion in a URL query parameter or `application/x-www-form-urlencoded` payload (`' '` becomes `'+'`).
 pub fun QueryEscape(s: String) -> String {
 	let n = s.Len()
-	var i = 0
-	for i < n {
-		let b = s.ByteAt(i)
-		if b == b' ' || !IsUnreserved(b) {
-			return encoding.FormUrlEncode(s.Bytes())
+	var needsEscape = false
+	fixed (s) {
+		unsafe {
+			let sp = s.AsPtr()
+			var i = 0
+			for i < n {
+				let b = *(sp + i)
+				if !IsUnreserved(b) {
+					needsEscape = true
+					break
+				}
+				i += 1
+			}
 		}
-		i += 1
 	}
-	s
+	if !needsEscape {
+		return s
+	}
+	encoding.FormUrlEncode(s.Bytes())
 }
 
 fun UnescapeInternal(s: String, plusAsSpace: Bool) -> String ! UrlError {
 	let n = s.Len()
 	// Fast path: return original string when no escape sequence or '+'->space conversion is needed.
-	var scan = 0
-	for scan < n {
-		let b = s.ByteAt(scan)
-		if b == b'%' || (plusAsSpace && b == b'+') {
-			break
+	var needsDecode = false
+	fixed (s) {
+		unsafe {
+			let sp = s.AsPtr()
+			var scan = 0
+			for scan < n {
+				let b = *(sp + scan)
+				if b == b'%' || (plusAsSpace && b == b'+') {
+					needsDecode = true
+					break
+				}
+				scan += 1
+			}
 		}
-		scan += 1
 	}
-	if scan == n {
+	if !needsDecode {
 		return .Ok(s)
 	}
 
@@ -218,7 +343,7 @@ pub fun QueryUnescape(s: String) -> String ! UrlError {
 
 /// Escapes a single URL path segment (`'/'`, `'?'`, `'#'`, `':'`, `' '` and non-ASCII bytes are percent-encoded).
 pub fun PathEscape(s: String) -> String {
-	EscapeBy(s, IsSegmentSafe)
+	EscapeByMask(s, CLS_SEGMENT)
 }
 
 /// Unescapes a percent-encoded path or URI component (`'+'` is preserved literally).
@@ -265,11 +390,11 @@ fun EscapeFullPath(p: String, allowLeadingColon: Bool) -> String {
 }
 
 fun EscapeUserinfo(s: String) -> String {
-	EscapeBy(s, IsUserinfoSafe)
+	EscapeByMask(s, CLS_USERINFO)
 }
 
 fun EscapeFragment(s: String) -> String {
-	EscapeBy(s, IsFragmentSafe)
+	EscapeByMask(s, CLS_FRAGMENT)
 }
 
 fun EscapeHost(host: String) -> String {
