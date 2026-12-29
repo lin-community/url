@@ -1,5 +1,7 @@
 // Multi-value query string and `application/x-www-form-urlencoded` map and parser.
 
+import core.mem as mem
+
 /// Multi-value key-value map for URL query parameters and `application/x-www-form-urlencoded` payloads.
 pub struct Values {
 	pub entries: Map[String, List[String]]
@@ -12,13 +14,11 @@ def Values {
 	}
 
 	/// Returns the first value associated with `key`, or `""` if absent.
-
 	pub fun Get(self, key: String) -> String {
 		self.GetOr(key, "")
 	}
 
 	/// Returns the first value associated with `key`, or `fallback` if absent.
-
 	pub fun GetOr(self, key: String, fallback: String) -> String {
 		match self.entries.Get(key) {
 			.Some(list) => if list.Len() > 0 { list[0] } else { fallback }
@@ -27,7 +27,6 @@ def Values {
 	}
 
 	/// Returns a fresh list containing all values associated with `key`.
-
 	pub fun GetAll(self, key: String) -> List[String] {
 		match self.entries.Get(key) {
 			.Some(src) => {
@@ -40,19 +39,16 @@ def Values {
 	}
 
 	/// Returns `true` if `key` exists in `self`.
-
 	pub fun Has(self, key: String) -> Bool {
 		self.entries.Has(key)
 	}
 
 	/// Replaces any existing values for `key` with the single value `val`.
-
 	pub fun Set(var self, key: String, val: String) {
 		self.entries.Set(key, [val])
 	}
 
 	/// Appends `val` to the list of values associated with `key`.
-
 	pub fun Add(var self, key: String, val: String) {
 		match self.entries.Get(key) {
 			.Some(list) => list.Push(val)
@@ -65,13 +61,11 @@ def Values {
 	}
 
 	/// Removes `key` and all its values, returning `true` if `key` was present.
-
 	pub fun Del(var self, key: String) -> Bool {
 		self.entries.Delete(key)
 	}
 
 	/// Returns all keys sorted lexicographically.
-
 	pub fun Keys(self) -> List[String] {
 		let ks = self.entries.Keys()
 		ks.Sort()
@@ -79,84 +73,234 @@ def Values {
 	}
 
 	/// Returns the number of distinct keys.
-
 	pub fun Len(self) -> I64 {
 		self.entries.Len()
 	}
 
-	/// Encodes `self` into deterministic `key=value&...` query/form format sorted by key.
-
-	pub fun Encode(self) -> String {
+	/// Appends deterministic key-sorted `key=value&...` query/form encoding directly into `dst`,
+	/// returning the number of bytes appended.
+	pub fun EncodeInto(self, dst: List[U8]) -> I64 {
+		let nKeys = self.entries.Len()
+		if nKeys == 0 {
+			return 0
+		}
+		let startLen = dst.Len()
 		let ks = self.entries.Keys()
 		if ks.Len() > 1 {
 			ks.Sort()
 		}
-		var cap: I64 = 0
+		dst.Reserve(nKeys * 24)
+		var first = true
 		for k in ks {
-			cap += k.Len() + 1
 			if let .Some(vs) = self.entries.Get(k) {
+				let kFirstBad = FindFirstDisallowed(k, CLS_UNRESERVED)
 				for v in vs {
-					cap += v.Len() + 2
+					if !first {
+						dst.Push(b'&')
+					}
+					first = false
+					_ = AppendEscapedMaskInto(dst, k, CLS_UNRESERVED, true, kFirstBad)
+					dst.Push(b'=')
+					let vFirstBad = FindFirstDisallowed(v, CLS_UNRESERVED)
+					_ = AppendEscapedMaskInto(dst, v, CLS_UNRESERVED, true, vFirstBad)
 				}
 			}
 		}
-		let sb = StringBuilder.WithCapacity(cap)
+		dst.Len() - startLen
+	}
+
+	/// Encodes `self` into deterministic `key=value&...` query/form format sorted by key.
+	pub fun Encode(self) -> String {
+		let nKeys = self.entries.Len()
+		if nKeys == 0 {
+			return ""
+		}
+		let ks = self.entries.Keys()
+		if ks.Len() > 1 {
+			ks.Sort()
+		}
+		// Single-allocation stack fast path when encoded output fits in 512 bytes.
+		// SAFETY: `stackBuf[0..w)` is completely written before `String.FromBytes` reads it.
+		let stackBuf: Array[U8, 512] = unsafe mem.Uninit[Array[U8, 512]]()
+		let bSl = stackBuf.AsSlice()
+		let clsSl = URL_ASCII_CLS
+		let hexSl = HEX_UPPER_BYTES
+		var w: I64 = 0
+		var overflow = false
 		var first = true
 		for k in ks {
 			if let .Some(vs) = self.entries.Get(k) {
 				for v in vs {
-					if !first {
-						sb.AppendByte(b'&')
+					fixed (bSl, clsSl, hexSl) {
+						// SAFETY: `bSl` is pinned for 512 bytes, `clsSl` for 256, `hexSl` for 16; `WriteMaskedRawPtr` bounds-checks `512`.
+						unsafe {
+							let dp = bSl.AsPtr()
+							let cp = clsSl.AsPtr()
+							let hp = hexSl.AsPtr()
+							if !first {
+								if w >= 512 {
+									overflow = true
+								} else {
+									*(dp + w) = b'&'
+									w += 1
+								}
+							}
+							first = false
+							if !overflow {
+								w = WriteMaskedRawPtr(dp, w, 512, k, CLS_UNRESERVED, true, cp, hp)
+								if w < 0 || w >= 512 {
+									overflow = true
+								} else {
+									*(dp + w) = b'='
+									w += 1
+									w = WriteMaskedRawPtr(dp, w, 512, v, CLS_UNRESERVED, true, cp, hp)
+									if w < 0 {
+										overflow = true
+									}
+								}
+							}
+						}
 					}
-					first = false
-					AppendQueryEscape(sb, k)
-					sb.AppendByte(b'=')
-					AppendQueryEscape(sb, v)
+					if overflow {
+						break
+					}
 				}
 			}
+			if overflow {
+				break
+			}
 		}
-		sb.Build()
+		if !overflow {
+			return String.FromBytes(stackBuf.AsSlice()[0..w])
+		}
+		let dst = List[U8].WithCapacity(nKeys * 24 + 64)
+		_ = self.EncodeInto(dst)
+		String.FromBytes(dst.AsSlice())
 	}
 }
 
-fun ParsePairs(raw: String) -> Values ! UrlError {
+struct QueryScanBatch {
+	count: I64
+	nextPos: I64
+}
+
+/// `@NoGC` single-pin query pair scanner filling up to 32 pairs into caller stack arrays.
+/// `flags[i]` bit 0 = key has `%`/`+`, bit 1 = val has `%`/`+`, bit 2 = pair has `=`.
+@NoGC
+fun ScanQueryBatch(
+	raw: String,
+	startPos: I64,
+	var kStarts: Array[I64, 32],
+	var kEnds: Array[I64, 32],
+	var vStarts: Array[I64, 32],
+	var vEnds: Array[I64, 32],
+	var flags: Array[U8, 32],
+) -> QueryScanBatch {
 	let n = raw.Len()
-	let pairCount = CountByte(raw, b'&') + 1
-	let cap = if pairCount > 64 { 64 } else { pairCount }
-	var out = Values{ entries: Map[String, List[String]].WithCapacity(cap) }
-	var pos = 0
-	for pos <= n {
-		var amp = pos
-		var eq: I64 = -1
-		fixed (raw) {
-			unsafe {
-				let rp = raw.AsPtr()
-				for amp < n {
-					let b = *(rp + amp)
+	var pos = startPos
+	var count = 0
+	fixed (raw) {
+		// SAFETY: `raw` is pinned for `n` readable bytes; `count < 32` bounds all stack arrays.
+		unsafe {
+			let rp = raw.AsPtr()
+			for pos < n && count < 32 {
+				var i = pos
+				var eq: I64 = -1
+				var kEsc: U8 = 0u8
+				var vEsc: U8 = 0u8
+				for i < n {
+					let b = *(rp + i)
 					if b == b'&' {
 						break
 					}
 					if b == b'=' && eq < 0 {
-						eq = amp
+						eq = i
+					} else if b == b'%' || b == b'+' {
+						if eq < 0 {
+							kEsc = 1u8
+						} else {
+							vEsc = 2u8
+						}
 					}
-					amp += 1
+					i += 1
 				}
+				if i > pos {
+					if eq < 0 {
+						kStarts[count] = pos
+						kEnds[count] = i
+						vStarts[count] = i
+						vEnds[count] = i
+						flags[count] = kEsc
+					} else {
+						kStarts[count] = pos
+						kEnds[count] = eq
+						vStarts[count] = eq + 1
+						vEnds[count] = i
+						flags[count] = kEsc | vEsc | 4u8
+					}
+					count += 1
+				}
+				pos = i + 1
 			}
 		}
-		if amp == pos {
-			pos = amp + 1
-			continue
-		}
-		if eq < 0 {
-			let k = try QueryUnescape(raw[pos..amp])
-			out.Add(k, "")
-		} else {
-			let k = try QueryUnescape(raw[pos..eq])
-			let v = try QueryUnescape(raw[eq + 1..amp])
-			out.Add(k, v)
-		}
-		pos = amp + 1
 	}
+	QueryScanBatch{ count: count; nextPos: pos }
+}
+
+fun ParsePairsInto(raw: String, var out: Values) -> Unit ! UrlError {
+	let n = raw.Len()
+	if n == 0 {
+		return .Ok(.())
+	}
+	// SAFETY: `ScanQueryBatch` writes indices `0..batch.count` before the loop reads them.
+	var kStarts: Array[I64, 32] = unsafe mem.Uninit[Array[I64, 32]]()
+	// SAFETY: `ScanQueryBatch` writes indices `0..batch.count` before the loop reads them.
+	var kEnds: Array[I64, 32] = unsafe mem.Uninit[Array[I64, 32]]()
+	// SAFETY: `ScanQueryBatch` writes indices `0..batch.count` before the loop reads them.
+	var vStarts: Array[I64, 32] = unsafe mem.Uninit[Array[I64, 32]]()
+	// SAFETY: `ScanQueryBatch` writes indices `0..batch.count` before the loop reads them.
+	var vEnds: Array[I64, 32] = unsafe mem.Uninit[Array[I64, 32]]()
+	// SAFETY: `ScanQueryBatch` writes indices `0..batch.count` before the loop reads them.
+	var flags: Array[U8, 32] = unsafe mem.Uninit[Array[U8, 32]]()
+	var pos = 0
+	for pos < n {
+		let batch = ScanQueryBatch(raw, pos, var kStarts, var kEnds, var vStarts, var vEnds, var flags)
+		var i = 0
+		for i < batch.count {
+			let f = flags[i]
+			let kRaw = raw[kStarts[i]..kEnds[i]]
+			let k = if (f & 1u8) != 0u8 {
+				try QueryUnescape(kRaw)
+			} else {
+				kRaw
+			}
+			let v = if (f & 4u8) == 0u8 {
+				""
+			} else {
+				let vRaw = raw[vStarts[i]..vEnds[i]]
+				if (f & 2u8) != 0u8 {
+					try QueryUnescape(vRaw)
+				} else {
+					vRaw
+				}
+			}
+			out.Add(k, v)
+			i += 1
+		}
+		pos = batch.nextPos
+	}
+	.Ok(.())
+}
+
+fun ParsePairs(raw: String) -> Values ! UrlError {
+	let n = raw.Len()
+	if n == 0 {
+		return .Ok(Values{ entries: Map[String, List[String]].WithCapacity(4) })
+	}
+	let estPairs = (n >> 4) + 4
+	let cap = if estPairs > 64 { 64 } else { estPairs }
+	var out = Values{ entries: Map[String, List[String]].WithCapacity(cap) }
+	_ = try ParsePairsInto(raw, var out)
 	.Ok(out)
 }
 
@@ -170,7 +314,22 @@ pub fun ParseQuery(query: String) -> Values ! UrlError {
 	ParsePairs(q)
 }
 
+/// Parses a URL query string (with or without a leading `'?'`) and merges entries into `dst`.
+pub fun ParseQueryInto(query: String, var dst: Values) -> Unit ! UrlError {
+	let q = if query.StartsWith("?") {
+		query[1..query.Len()]
+	} else {
+		query
+	}
+	ParsePairsInto(q, var dst)
+}
+
 /// Parses an `application/x-www-form-urlencoded` body into `Values`.
 pub fun ParseForm(body: String) -> Values ! UrlError {
 	ParsePairs(body)
+}
+
+/// Parses an `application/x-www-form-urlencoded` body and merges entries into `dst`.
+pub fun ParseFormInto(body: String, var dst: Values) -> Unit ! UrlError {
+	ParsePairsInto(body, var dst)
 }

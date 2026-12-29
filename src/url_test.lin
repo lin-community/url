@@ -898,3 +898,160 @@ fun TestConcurrentParseResolveAndQueryRace(t: ^testing.Test) {
 		i += 1
 	}
 }
+
+fun RepeatUrlStr(s: String, count: I64) -> String {
+	let sb = StringBuilder.WithCapacity(s.Len() * count)
+	var i = 0
+	for i < count {
+		sb.Append(s)
+		i += 1
+	}
+	sb.Build()
+}
+
+@Test
+fun TestZeroAllocIntoApisAndLargeFallbacks(t: ^testing.Test) {
+	// QueryEscapeInto & PathEscapeInto (prefix preservation + stack & heap paths).
+	let qDst = List[U8].WithCapacity(64)
+	qDst.AppendSlice("k=".Bytes())
+	let qWritten = QueryEscapeInto("hello world/a+b你好", qDst)
+	let qExpected = QueryEscape("hello world/a+b你好")
+	t.Equal(qWritten, qExpected.Len())
+	t.Equal(String.FromBytes(qDst.AsSlice()), "k=" + qExpected)
+
+	let longPlain = RepeatUrlStr("abc def/你好 ", 25)
+	let longDst = List[U8].WithCapacity(1024)
+	let longEsc = QueryEscape(longPlain)
+	t.Equal(QueryEscapeInto(longPlain, longDst), longEsc.Len())
+	t.Equal(String.FromBytes(longDst.AsSlice()), longEsc)
+
+	let pDst = List[U8].WithCapacity(64)
+	pDst.AppendSlice("/".Bytes())
+	let pWritten = PathEscapeInto("a/b c+d?e", pDst)
+	t.Equal(pWritten, PathEscape("a/b c+d?e").Len())
+	t.Equal(String.FromBytes(pDst.AsSlice()), "/a%2Fb%20c+d%3Fe")
+
+	// QueryUnescapeInto & PathUnescapeInto (prefix preservation + large heap path + rollback on error).
+	let uDst = List[U8].WithCapacity(1024)
+	uDst.AppendSlice("PRE:".Bytes())
+	match QueryUnescapeInto(longEsc, uDst) {
+		.Ok(n) => {
+			t.Equal(n, longPlain.Len())
+			t.Equal(String.FromBytes(uDst.AsSlice()), "PRE:" + longPlain)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	let errDst = List[U8].WithCapacity(1024)
+	errDst.AppendSlice("KEEP".Bytes())
+	if let .Ok(_) = QueryUnescapeInto("ok+bad%2", errDst) {
+		t.Fail("expected error on truncated small escape")
+	}
+	t.Equal(String.FromBytes(errDst.AsSlice()), "KEEP")
+
+	let largeBad = RepeatUrlStr("abcdefghij", 60) + "%ZZ"
+	if let .Ok(_) = PathUnescapeInto(largeBad, errDst) {
+		t.Fail("expected error on invalid large escape")
+	}
+	t.Equal(String.FromBytes(errDst.AsSlice()), "KEEP")
+
+	// CleanPathInto (prefix preservation + deep > 64 segments heap fallback).
+	let cpDst = List[U8].WithCapacity(128)
+	cpDst.AppendSlice("BASE".Bytes())
+	t.Equal(CleanPathInto("/a/b/../c/./d", cpDst), 6)
+	t.Equal(String.FromBytes(cpDst.AsSlice()), "BASE/a/c/d")
+
+	let deepDirty = RepeatUrlStr("/seg", 72) + "/../tail/."
+	let deepExpected = RepeatUrlStr("/seg", 71) + "/tail/"
+	t.Equal(CleanPath(deepDirty), deepExpected)
+	let deepDst = List[U8].WithCapacity(512)
+	t.Equal(CleanPathInto(deepDirty, deepDst), deepExpected.Len())
+	t.Equal(String.FromBytes(deepDst.AsSlice()), deepExpected)
+
+	// Url.AppendTo & ToString (> 512 B heap fallback + IPv6 + opaque + star + relative).
+	let longPath = "/" + RepeatUrlStr("segment/", 80) + "item%20name"
+	let longUrlRaw = "https://user:pw@example.com:8443" + longPath + "?a=1&b=2#frag%201"
+	let longUrl = match Parse(longUrlRaw) {
+		.Ok(u) => u
+		.Err(e) => {
+			t.Fail(e.ToString())
+			Url{}
+		}
+	}
+	t.Equal(longUrl.ToString(), longUrlRaw)
+	let appDst = List[U8].WithCapacity(1024)
+	appDst.AppendSlice("URL=".Bytes())
+	let appLen = longUrl.AppendTo(appDst)
+	t.Equal(appLen, longUrlRaw.Len())
+	t.Equal(String.FromBytes(appDst.AsSlice()), "URL=" + longUrlRaw)
+
+	// Values.EncodeInto, ParseQueryInto, ParseFormInto (> 32 pairs batch boundary + > 512 B Encode fallback).
+	let sb = StringBuilder.WithCapacity(1024)
+	var idx = 0
+	for idx < 45 {
+		if idx > 0 {
+			sb.AppendByte(b'&')
+		}
+		sb.Append("key_${idx}=val+${idx}%21")
+		idx += 1
+	}
+	let bigQuery = sb.Build()
+	var merged = Values.New()
+	merged.Set("existing", "yes")
+	match ParseQueryInto("?" + bigQuery, var merged) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Equal(merged.Len(), 46)
+	t.Equal(merged.Get("existing"), "yes")
+	t.Equal(merged.Get("key_0"), "val 0!")
+	t.Equal(merged.Get("key_44"), "val 44!")
+
+	let encodedBig = merged.Encode()
+	let encDst = List[U8].WithCapacity(1024)
+	encDst.AppendSlice("?".Bytes())
+	let encLen = merged.EncodeInto(encDst)
+	t.Equal(encLen, encodedBig.Len())
+	t.Equal(String.FromBytes(encDst.AsSlice()), "?" + encodedBig)
+
+	var formDst = Values.New()
+	match ParseFormInto("a=1+2&b=%2F", var formDst) {
+		.Ok(_) => {
+			t.Equal(formDst.Get("a"), "1 2")
+			t.Equal(formDst.Get("b"), "/")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestSinglePassParseControlAndHostEdgeCases(t: ^testing.Test) {
+	// Control character in fragment must still fail with InvalidInput (global precedence).
+	match Parse("https://example.com/ok?a=1#bad\nfrag") {
+		.Ok(_) => t.Fail("expected control char in fragment to fail")
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput for fragment ctrl char")
+	}
+	match Parse("https://example.com/ok#bad%2") {
+		.Ok(_) => t.Fail("expected malformed percent in fragment to fail")
+		.Err(e) => t.Assert(e.kind == .InvalidEncoding, "expected InvalidEncoding for fragment %2")
+	}
+	// Invalid host chars with and without port.
+	for badHost in [
+		"http://ex<ample.com/", "http://ex>ample.com:80/", "http://ex\\ample.com/",
+		"http://ex\"ample.com:443/",
+	] {
+		match Parse(badHost) {
+			.Ok(_) => t.Fail("expected invalid host error for " + badHost)
+			.Err(e) => t.Assert(e.kind == .InvalidHost, "expected InvalidHost for " + badHost)
+		}
+	}
+	// Long uppercase host (> 256 B) exercises AsciiToLowerNeeded heap fallback.
+	let longHost = RepeatUrlStr("SUB.", 70) + "EXAMPLE.COM"
+	match Parse("HTTPS://" + longHost + "/path") {
+		.Ok(u) => {
+			t.Equal(u.scheme, "https")
+			t.Equal(u.host, RepeatUrlStr("sub.", 70) + "example.com")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+}

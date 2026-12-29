@@ -1,6 +1,6 @@
 //! Pure-Lin RFC 3986 URL, query string, percent-encoding, and `application/x-www-form-urlencoded` parser and builder.
 
-import std.strings
+import core.mem as mem
 
 /// Parsed RFC 3986 URL / URI reference.
 pub struct Url {
@@ -20,15 +20,27 @@ pub struct Url {
 }
 
 fun ValidateHost(host: String, isIpv6: Bool) -> Unit ! UrlError {
-	var i = 0
-	for i < host.Len() {
-		let b = host.ByteAt(i)
-		if b < 0x20 as U8 || b == 0x7F as U8 || b == b' ' || b == b'/' || b == b'\\' ||
-				b == b'?' || b == b'#' || b == b'@' || b == b'"' || b == b'<' || b == b'>' ||
-				b == b'[' || b == b']' || (!isIpv6 && b == b':') {
-			return .Err(UrlError.New(.InvalidHost, "invalid character in host"))
+	let n = host.Len()
+	var invalid = false
+	fixed (host) {
+		// SAFETY: `host` is pinned for `n` readable bytes; `i` stays in `[0, n)`.
+		unsafe {
+			let hp = host.AsPtr()
+			var i = 0
+			for i < n {
+				let b = *(hp + i)
+				if b < 0x20u8 || b == 0x7Fu8 || b == b' ' || b == b'/' || b == b'\\' ||
+						b == b'?' || b == b'#' || b == b'@' || b == b'"' || b == b'<' ||
+						b == b'>' || b == b'[' || b == b']' || (!isIpv6 && b == b':') {
+					invalid = true
+					break
+				}
+				i += 1
+			}
 		}
-		i += 1
+	}
+	if invalid {
+		return .Err(UrlError.New(.InvalidHost, "invalid character in host"))
 	}
 	if isIpv6 && !IsValidIpv6Literal(host) {
 		return .Err(UrlError.New(.InvalidHost, "invalid IPv6 host literal"))
@@ -270,7 +282,7 @@ fun ValidateUserinfo(userinfo: String) -> Unit ! UrlError {
 	var i = 0
 	for i < userinfo.Len() {
 		let b = userinfo.ByteAt(i)
-		if b < 0x20 as U8 || b == 0x7F as U8 || b == b' ' || b == b'/' || b == b'\\' {
+		if b < 0x20u8 || b == 0x7Fu8 || b == b' ' || b == b'/' || b == b'\\' {
 			return .Err(UrlError.New(.InvalidInput, "invalid character in userinfo"))
 		}
 		i += 1
@@ -298,82 +310,326 @@ fun ValidatePort(port: String) -> I64 ! UrlError {
 	.Ok(acc)
 }
 
-fun ExtractScheme(s: String) -> struct(String, String) ! UrlError {
-	var i = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
-		if b == b':' {
-			if i == 0 {
-				return .Err(UrlError.New(.InvalidScheme, "missing protocol scheme"))
-			}
-			let scheme = AsciiToLowerNeeded(s[0..i])
-			return .Ok(.(scheme, s[i + 1..s.Len()]))
-		}
-		if i == 0 {
-			if !IsAlpha(b) {
-				return .Ok(.("", s))
-			}
-		} else {
-			if !IsAlpha(b) && !IsDigit(b) && b != b'+' && b != b'-' && b != b'.' {
-				return .Ok(.("", s))
-			}
-		}
-		i += 1
-	}
-	.Ok(.("", s))
+// Bit flags for compact `UrlScanInfo.flags`.
+const URL_FLG_CTRL: U32 = 1u32
+const URL_FLG_FRAG_PCT: U32 = 2u32
+const URL_FLG_QUERY_SPACE: U32 = 4u32
+const URL_FLG_SCHEME_UPPER: U32 = 8u32
+const URL_FLG_HAS_AUTH: U32 = 16u32
+const URL_FLG_AUTH_SPACE: U32 = 32u32
+const URL_FLG_HOST_BRACKET: U32 = 64u32
+const URL_FLG_HOST_PCT: U32 = 128u32
+const URL_FLG_HOST_UPPER: U32 = 256u32
+const URL_FLG_HOST_INVALID: U32 = 512u32
+const URL_FLG_PATH_PCT: U32 = 1024u32
+const URL_FLG_PATH_UNSAFE: U32 = 2048u32
+
+struct UrlScanInfo {
+	flags: U32
+	schemeEnd: I64
+	authEnd: I64
+	qIdx: I64
+	hashIdx: I64
+	firstAt: I64
+	lastAt: I64
+	hostFirstColon: I64
+	hostLastColon: I64
 }
 
+/// True single-pass `@NoGC` structural URL scanner: visits every byte of `raw` at most once
+/// inside a single `fixed` block, enforcing global control-char rejection while locating all
+/// RFC 3986 component boundaries and fast-path cleanliness flags.
 @NoGC
-fun HasCtrlChar(raw: String) -> Bool {
+fun ScanUrlSinglePass(raw: String) -> UrlScanInfo {
 	let n = raw.Len()
-	fixed (raw) {
+	var flags: U32 = 0u32
+	var schemeEnd: I64 = -1
+	var authEnd: I64 = -1
+	var qIdx: I64 = -1
+	var hashIdx: I64 = -1
+	var firstAt: I64 = -1
+	var lastAt: I64 = -1
+	var hostFirstColon: I64 = -1
+	var hostLastColon: I64 = -1
+
+	let clsSl = URL_ASCII_CLS
+	fixed (raw, clsSl) {
+		// SAFETY: `raw` is pinned for `n` readable bytes and `clsSl` has 256 entries indexed by `U8`.
 		unsafe {
 			let rp = raw.AsPtr()
+			let cp = clsSl.AsPtr()
 			var i = 0
+
+			// 1. Scan potential scheme prefix `[0..schemeEnd)`.
+			if n > 0 {
+				let c0 = *(rp + 0)
+				if c0 < 0x20u8 || c0 == 0x7Fu8 {
+					return UrlScanInfo{
+						flags: URL_FLG_CTRL
+						schemeEnd: -1
+						authEnd: -1
+						qIdx: -1
+						hashIdx: -1
+						firstAt: -1
+						lastAt: -1
+						hostFirstColon: -1
+						hostLastColon: -1
+					}
+				}
+				if c0 == b':' {
+					schemeEnd = 0
+					i = 1
+				} else if (*(cp + c0 as I64) & CLS_ALPHA) != 0u8 {
+					if c0 <= b'Z' {
+						flags = flags | URL_FLG_SCHEME_UPPER
+					}
+					var s = 1
+					for s < n {
+						let c = *(rp + s)
+						if c == b':' {
+							schemeEnd = s
+							i = s + 1
+							break
+						}
+						if c < 0x20u8 || c == 0x7Fu8 {
+							return UrlScanInfo{
+								flags: URL_FLG_CTRL
+								schemeEnd: -1
+								authEnd: -1
+								qIdx: -1
+								hashIdx: -1
+								firstAt: -1
+								lastAt: -1
+								hostFirstColon: -1
+								hostLastColon: -1
+							}
+						}
+						if (*(cp + c as I64) & (CLS_ALPHA | CLS_DIGIT)) != 0u8 {
+							if c >= b'A' && c <= b'Z' {
+								flags = flags | URL_FLG_SCHEME_UPPER
+							}
+						} else if c != b'+' && c != b'-' && c != b'.' {
+							// Not a scheme: reset `i = 0` so `[0..s)` is scanned as path/rest.
+							flags = flags & ~URL_FLG_SCHEME_UPPER
+							i = 0
+							break
+						}
+						s += 1
+					}
+					if schemeEnd < 0 {
+						flags = flags & ~URL_FLG_SCHEME_UPPER
+						i = 0
+					}
+				}
+			}
+
+			// 2. Optional `//authority` section.
+			if schemeEnd != 0 && n - i >= 2 && *(rp + i) == b'/' && *(rp + i + 1) == b'/' {
+				flags = flags | URL_FLG_HAS_AUTH
+				i += 2
+				for i < n {
+					let c = *(rp + i)
+					if c == b'/' || c == b'?' || c == b'#' {
+						break
+					}
+					if c < 0x20u8 || c == 0x7Fu8 {
+						return UrlScanInfo{
+							flags: URL_FLG_CTRL
+							schemeEnd: -1
+							authEnd: -1
+							qIdx: -1
+							hashIdx: -1
+							firstAt: -1
+							lastAt: -1
+							hostFirstColon: -1
+							hostLastColon: -1
+						}
+					}
+					if c == b' ' {
+						flags = flags | URL_FLG_AUTH_SPACE
+					} else if c == b'@' {
+						if firstAt < 0 {
+							firstAt = i
+						}
+						lastAt = i
+						flags = flags & ~(URL_FLG_HOST_BRACKET | URL_FLG_HOST_PCT | URL_FLG_HOST_UPPER | URL_FLG_HOST_INVALID)
+						hostFirstColon = -1
+						hostLastColon = -1
+					} else if c == b'[' || c == b']' {
+						flags = flags | URL_FLG_HOST_BRACKET
+					} else if c == b':' {
+						if hostFirstColon < 0 {
+							hostFirstColon = i
+						}
+						hostLastColon = i
+					} else if c == b'%' {
+						flags = flags | URL_FLG_HOST_PCT
+					} else if c >= b'A' && c <= b'Z' {
+						flags = flags | URL_FLG_HOST_UPPER
+					} else if c == b'\\' || c == b'"' || c == b'<' || c == b'>' {
+						flags = flags | URL_FLG_HOST_INVALID
+					}
+					i += 1
+				}
+				authEnd = i
+			}
+
+			// 3. Path / opaque section until `?`, `#`, or end.
 			for i < n {
 				let c = *(rp + i)
-				if c < 0x20 as U8 || c == 0x7F as U8 {
-					return true
+				if c == b'?' || c == b'#' {
+					break
+				}
+				if c < 0x20u8 || c == 0x7Fu8 {
+					return UrlScanInfo{
+						flags: URL_FLG_CTRL
+						schemeEnd: -1
+						authEnd: -1
+						qIdx: -1
+						hashIdx: -1
+						firstAt: -1
+						lastAt: -1
+						hostFirstColon: -1
+						hostLastColon: -1
+					}
+				}
+				if c == b'%' {
+					flags = flags | URL_FLG_PATH_PCT
+				} else if (*(cp + c as I64) & CLS_FULLPATH) == 0u8 {
+					flags = flags | URL_FLG_PATH_UNSAFE
 				}
 				i += 1
 			}
+
+			// 4. Optional `?query` section until `#` or end.
+			if i < n && *(rp + i) == b'?' {
+				qIdx = i
+				i += 1
+				for i < n {
+					let c = *(rp + i)
+					if c == b'#' {
+						break
+					}
+					if c < 0x20u8 || c == 0x7Fu8 {
+						return UrlScanInfo{
+							flags: URL_FLG_CTRL
+							schemeEnd: -1
+							authEnd: -1
+							qIdx: -1
+							hashIdx: -1
+							firstAt: -1
+							lastAt: -1
+							hostFirstColon: -1
+							hostLastColon: -1
+						}
+					}
+					if c == b' ' {
+						flags = flags | URL_FLG_QUERY_SPACE
+					}
+					i += 1
+				}
+			}
+
+			// 5. Optional `#fragment` section until end.
+			if i < n && *(rp + i) == b'#' {
+				hashIdx = i
+				i += 1
+				for i < n {
+					let c = *(rp + i)
+					if c < 0x20u8 || c == 0x7Fu8 {
+						return UrlScanInfo{
+							flags: URL_FLG_CTRL
+							schemeEnd: -1
+							authEnd: -1
+							qIdx: -1
+							hashIdx: -1
+							firstAt: -1
+							lastAt: -1
+							hostFirstColon: -1
+							hostLastColon: -1
+						}
+					}
+					if c == b'%' {
+						flags = flags | URL_FLG_FRAG_PCT
+					}
+					i += 1
+				}
+			}
 		}
 	}
-	false
+
+	UrlScanInfo{
+		flags: flags
+		schemeEnd: schemeEnd
+		authEnd: authEnd
+		qIdx: qIdx
+		hashIdx: hashIdx
+		firstAt: firstAt
+		lastAt: lastAt
+		hostFirstColon: hostFirstColon
+		hostLastColon: hostLastColon
+	}
 }
 
 /// Parses an absolute or relative RFC 3986 URL / URI reference.
 pub fun Parse(raw: String) -> Url ! UrlError {
-	if HasCtrlChar(raw) {
-		return .Err(UrlError.New(.InvalidInput, "invalid control character in URL"))
+	let n = raw.Len()
+	if n == 0 {
+		return .Ok(Url{})
 	}
-	if raw == "*" {
+	if n == 1 && raw.ByteAt(0) == b'*' {
 		return .Ok(Url{ path: "*" })
 	}
 
-	var rest = raw
-	var fragment = ""
-	let hashIdx = IndexOfByte(rest, b'#')
-	if hashIdx >= 0 {
-		fragment = try PathUnescape(rest[hashIdx + 1..rest.Len()])
-		rest = rest[0..hashIdx]
+	let info = ScanUrlSinglePass(raw)
+	let flg = info.flags
+	if (flg & URL_FLG_CTRL) != 0u32 {
+		return .Err(UrlError.New(.InvalidInput, "invalid control character in URL"))
 	}
 
-	let sp = try ExtractScheme(rest)
-	let scheme = sp.0
-	rest = sp.1
+	let fragEnd = if info.hashIdx >= 0 { info.hashIdx } else { n }
+	let fragment = if info.hashIdx >= 0 {
+		let fragRaw = raw[info.hashIdx + 1..n]
+		if (flg & URL_FLG_FRAG_PCT) != 0u32 {
+			try PathUnescape(fragRaw)
+		} else {
+			fragRaw
+		}
+	} else {
+		""
+	}
+
+	if info.schemeEnd == 0 {
+		return .Err(UrlError.New(.InvalidScheme, "missing protocol scheme"))
+	}
+	let scheme = if info.schemeEnd > 0 {
+		let rawScheme = raw[0..info.schemeEnd]
+		if (flg & URL_FLG_SCHEME_UPPER) != 0u32 {
+			AsciiToLowerNeeded(rawScheme)
+		} else {
+			rawScheme
+		}
+	} else {
+		""
+	}
+
+	let restStart = if info.schemeEnd > 0 {
+		info.schemeEnd + 1
+	} else {
+		0
+	}
+	let restEnd = if info.qIdx >= 0 { info.qIdx } else { fragEnd }
 
 	var rawQuery = ""
-	let qIdx = IndexOfByte(rest, b'?')
-	if qIdx >= 0 {
-		rawQuery = rest[qIdx + 1..rest.Len()]
-		if IndexOfByte(rawQuery, b' ') >= 0 {
+	if info.qIdx >= 0 {
+		if (flg & URL_FLG_QUERY_SPACE) != 0u32 {
 			return .Err(UrlError.New(.InvalidInput, "invalid space in query"))
 		}
-		rest = rest[0..qIdx]
+		rawQuery = raw[info.qIdx + 1..fragEnd]
 	}
 
-	if scheme == "" && rest != "" && !rest.StartsWith("/") {
+	if scheme == "" && restEnd > restStart && raw.ByteAt(restStart) != b'/' {
+		let rest = raw[restStart..restEnd]
 		let segEnd = IndexOfByte(rest, b'/')
 		let firstSeg = if segEnd >= 0 { rest[0..segEnd] } else { rest }
 		if IndexOfByte(firstSeg, b':') >= 0 {
@@ -381,37 +637,26 @@ pub fun Parse(raw: String) -> Url ! UrlError {
 		}
 	}
 
-	if rest.StartsWith("//") {
-		let afterSlashes = rest[2..rest.Len()]
-		let slashIdx = IndexOfByte(afterSlashes, b'/')
-		let authority = if slashIdx >= 0 {
-			afterSlashes[0..slashIdx]
-		} else {
-			afterSlashes
-		}
-		if IndexOfByte(authority, b' ') >= 0 {
+	if (flg & URL_FLG_HAS_AUTH) != 0u32 {
+		if (flg & URL_FLG_AUTH_SPACE) != 0u32 {
 			return .Err(UrlError.New(.InvalidInput, "invalid space in authority"))
 		}
-		let rawPath = if slashIdx >= 0 {
-			afterSlashes[slashIdx..afterSlashes.Len()]
-		} else {
-			""
-		}
+		let authStart = restStart + 2
+		let authEnd = info.authEnd
 
 		var hasUser = false
 		var hasPassword = false
 		var username = ""
 		var password = ""
-		var hostport = authority
+		var hostStart = authStart
 
-		let atIdx = LastIndexOfByte(authority, b'@')
-		if atIdx >= 0 {
+		if info.lastAt >= 0 {
 			hasUser = true
-			let userinfo = authority[0..atIdx]
-			if IndexOfByte(userinfo, b'@') >= 0 {
+			if info.firstAt != info.lastAt {
 				return .Err(UrlError.New(.InvalidInput, "unescaped '@' in userinfo"))
 			}
-			hostport = authority[atIdx + 1..authority.Len()]
+			let userinfo = raw[authStart..info.lastAt]
+			hostStart = info.lastAt + 1
 			let colonIdx = IndexOfByte(userinfo, b':')
 			if colonIdx >= 0 {
 				hasPassword = true
@@ -427,7 +672,10 @@ pub fun Parse(raw: String) -> Url ! UrlError {
 
 		var host = ""
 		var port = ""
-		if hostport.StartsWith("[") {
+		let hostportLen = authEnd - hostStart
+
+		if hostportLen > 0 && raw.ByteAt(hostStart) == b'[' {
+			let hostport = raw[hostStart..authEnd]
 			let closeIdx = IndexOfByte(hostport, b']')
 			if closeIdx < 0 {
 				return .Err(UrlError.New(.InvalidHost, "missing closing ']' in IPv6 host"))
@@ -437,7 +685,7 @@ pub fun Parse(raw: String) -> Url ! UrlError {
 				return .Err(UrlError.New(.InvalidHost, "invalid IPv6 host literal"))
 			}
 			_ = try ValidateRawIpv6BracketContent(inner)
-			host = (try PathUnescape(inner)).ToAsciiLower()
+			host = AsciiToLowerNeeded(try PathUnescape(inner))
 			_ = try ValidateHost(host, true)
 			let tail = hostport[closeIdx + 1..hostport.Len()]
 			if tail.Len() > 0 {
@@ -448,29 +696,61 @@ pub fun Parse(raw: String) -> Url ! UrlError {
 				_ = try ValidatePort(port)
 			}
 		} else {
-			if IndexOfByte(hostport, b'[') >= 0 || IndexOfByte(hostport, b']') >= 0 {
+			if (flg & URL_FLG_HOST_BRACKET) != 0u32 {
 				return .Err(UrlError.New(.InvalidHost, "invalid bracket in host"))
 			}
-			let firstColon = IndexOfByte(hostport, b':')
-			if firstColon >= 0 {
-				let lastColon = LastIndexOfByte(hostport, b':')
-				if firstColon != lastColon {
+			if info.hostFirstColon >= 0 {
+				if info.hostFirstColon != info.hostLastColon {
 					return .Err(UrlError.New(.InvalidHost, "IPv6 host must be enclosed in '[' and ']'"))
 				}
-				host = (try PathUnescape(hostport[0..firstColon])).ToAsciiLower()
-				_ = try ValidateHost(host, false)
-				port = hostport[firstColon + 1..hostport.Len()]
+				let rawHost = raw[hostStart..info.hostFirstColon]
+				port = raw[info.hostFirstColon + 1..authEnd]
+				if (flg & URL_FLG_HOST_PCT) != 0u32 {
+					host = AsciiToLowerNeeded(try PathUnescape(rawHost))
+					_ = try ValidateHost(host, false)
+				} else {
+					if (flg & URL_FLG_HOST_INVALID) != 0u32 {
+						return .Err(UrlError.New(.InvalidHost, "invalid character in host"))
+					}
+					host = if (flg & URL_FLG_HOST_UPPER) != 0u32 {
+						AsciiToLowerNeeded(rawHost)
+					} else {
+						rawHost
+					}
+				}
 				_ = try ValidatePort(port)
 				if host == "" && port != "" {
 					return .Err(UrlError.New(.InvalidHost, "port specified without host"))
 				}
 			} else {
-				host = (try PathUnescape(hostport)).ToAsciiLower()
-				_ = try ValidateHost(host, false)
+				let rawHost = raw[hostStart..authEnd]
+				if (flg & URL_FLG_HOST_PCT) != 0u32 {
+					host = AsciiToLowerNeeded(try PathUnescape(rawHost))
+					_ = try ValidateHost(host, false)
+				} else {
+					if (flg & URL_FLG_HOST_INVALID) != 0u32 {
+						return .Err(UrlError.New(.InvalidHost, "invalid character in host"))
+					}
+					host = if (flg & URL_FLG_HOST_UPPER) != 0u32 {
+						AsciiToLowerNeeded(rawHost)
+					} else {
+						rawHost
+					}
+				}
 			}
 		}
 
-		let decodedPath = try PathUnescape(rawPath)
+		let rawPathSlice = raw[authEnd..restEnd]
+		let decodedPath = if (flg & URL_FLG_PATH_PCT) != 0u32 {
+			try PathUnescape(rawPathSlice)
+		} else {
+			rawPathSlice
+		}
+		let cleanRawPath = if (flg & URL_FLG_PATH_UNSAFE) != 0u32 {
+			SanitizeRawPath(rawPathSlice)
+		} else {
+			rawPathSlice
+		}
 		return .Ok(Url{
 			scheme: scheme
 			hasAuthority: true
@@ -481,13 +761,14 @@ pub fun Parse(raw: String) -> Url ! UrlError {
 			host: host
 			port: port
 			path: decodedPath
-			rawPath: SanitizeRawPath(rawPath)
+			rawPath: cleanRawPath
 			rawQuery: rawQuery
 			fragment: fragment
 		})
 	}
 
-	if scheme != "" && rest != "" && !rest.StartsWith("/") {
+	let rest = raw[restStart..restEnd]
+	if scheme != "" && rest != "" && rest.ByteAt(0) != b'/' {
 		if IndexOfByte(rest, b' ') >= 0 {
 			return .Err(UrlError.New(.InvalidInput, "invalid space in opaque URL"))
 		}
@@ -499,11 +780,20 @@ pub fun Parse(raw: String) -> Url ! UrlError {
 		})
 	}
 
-	let decodedPath = try PathUnescape(rest)
+	let decodedPath = if (flg & URL_FLG_PATH_PCT) != 0u32 {
+		try PathUnescape(rest)
+	} else {
+		rest
+	}
+	let cleanRawPath = if (flg & URL_FLG_PATH_UNSAFE) != 0u32 {
+		SanitizeRawPath(rest)
+	} else {
+		rest
+	}
 	.Ok(Url{
 		scheme: scheme
 		path: decodedPath
-		rawPath: SanitizeRawPath(rest)
+		rawPath: cleanRawPath
 		rawQuery: rawQuery
 		fragment: fragment
 	})
@@ -663,6 +953,362 @@ pub fun IsPrivateOrLoopbackHost(host: String) -> Bool {
 	false
 }
 
+/// `@NoGC` helper copying `src` into `dst[pos..pos+src.Len()]`.
+// SAFETY: Caller guarantees `dst + pos` has at least `src.Len()` writable bytes.
+@Inline
+@NoGC
+unsafe fun CopyStrToPtr(dst: *U8, pos: I64, src: String) -> I64 {
+	let n = src.Len()
+	if n == 0 {
+		return pos
+	}
+	fixed (src) {
+		// SAFETY: Caller guarantees `dst + pos` has at least `n` writable bytes; `src` is pinned for `n` bytes.
+		unsafe {
+			mem.Copy(dst + pos, src.AsPtr(), n)
+		}
+	}
+	pos + n
+}
+
+/// `@NoGC` writes `s` lowercased into `dp[pos..cap]`; returns updated pos or `-1` on overflow.
+// SAFETY: Caller guarantees `dp` has `cap` writable bytes.
+@NoGC
+unsafe fun WriteLowerRawPtr(dp: *U8, pos: I64, cap: I64, s: String) -> I64 {
+	let n = s.Len()
+	if n == 0 {
+		return pos
+	}
+	if pos + n > cap {
+		return -1
+	}
+	fixed (s) {
+		// SAFETY: `s` is pinned for `n` readable bytes; `pos + n <= cap` bounds `dp`.
+		unsafe {
+			let sp = s.AsPtr()
+			var i = 0
+			for i < n {
+				let b = *(sp + i)
+				*(dp + pos + i) = if b >= b'A' && b <= b'Z' { b + 32u8 } else { b }
+				i += 1
+			}
+		}
+	}
+	pos + n
+}
+
+/// `@NoGC` writes escaped host (with `[...]` for IPv6) into `dp[pos..cap]` in a single pin;
+/// returns updated pos or `-1` on overflow.
+// SAFETY: Caller guarantees `dp` has `cap` writable bytes, `cp` has 256 entries, `hp` has 16 entries.
+@NoGC
+unsafe fun WriteHostRawPtr(dp: *U8, pos: I64, cap: I64, host: String, cp: *U8, hp: *U8) -> I64 {
+	let n = host.Len()
+	if n == 0 {
+		return pos
+	}
+	var w = pos
+	fixed (host) {
+		// SAFETY: `host` is pinned for `n` readable bytes; every write checks `cap`.
+		unsafe {
+			let sp = host.AsPtr()
+			let mask = CLS_UNRESERVED | CLS_SUBDELIM
+			var isV6 = false
+			var i = 0
+			for i < n {
+				let b = *(sp + i)
+				if b == b':' {
+					isV6 = true
+					break
+				}
+				if (*(cp + b as I64) & mask) != 0u8 {
+					if w >= cap {
+						return -1
+					}
+					*(dp + w) = b
+					w += 1
+				} else {
+					if w + 3 > cap {
+						return -1
+					}
+					let v = b as I64
+					*(dp + w) = b'%'
+					*(dp + w + 1) = *(hp + ((v >> 4) & 15))
+					*(dp + w + 2) = *(hp + (v & 15))
+					w += 3
+				}
+				i += 1
+			}
+			if isV6 {
+				w = pos
+				if w >= cap {
+					return -1
+				}
+				*(dp + w) = b'['
+				w += 1
+				i = 0
+				for i < n {
+					let b = *(sp + i)
+					if b == b':' || (*(cp + b as I64) & mask) != 0u8 {
+						if w >= cap {
+							return -1
+						}
+						*(dp + w) = b
+						w += 1
+					} else {
+						if w + 3 > cap {
+							return -1
+						}
+						let v = b as I64
+						*(dp + w) = b'%'
+						*(dp + w + 1) = *(hp + ((v >> 4) & 15))
+						*(dp + w + 2) = *(hp + (v & 15))
+						w += 3
+					}
+					i += 1
+				}
+				if w >= cap {
+					return -1
+				}
+				*(dp + w) = b']'
+				w += 1
+			}
+		}
+	}
+	w
+}
+
+/// `@NoGC` writes sanitized raw path into `dp[pos..cap]`; returns updated pos or `-1` on overflow.
+// SAFETY: Caller guarantees `dp` has `cap` writable bytes, `cp` has 256, `hp` has 16, `hexDec` has 256.
+@NoGC
+unsafe fun WriteSanitizedRawPathPtr(dp: *U8, pos: I64, cap: I64, raw: String, cp: *U8, hp: *U8, hexDec: *I8) -> I64 {
+	let n = raw.Len()
+	if n == 0 {
+		return pos
+	}
+	var w = pos
+	fixed (raw) {
+		// SAFETY: `raw` is pinned for `n` bytes; every write checks `cap`.
+		unsafe {
+			let sp = raw.AsPtr()
+			var i = 0
+			for i < n {
+				let b = *(sp + i)
+				if b == b'%' && i + 2 < n && *(hexDec + *(sp + i + 1) as I64) >= 0i8 &&
+						*(hexDec + *(sp + i + 2) as I64) >= 0i8 {
+					if w + 3 > cap {
+						return -1
+					}
+					*(dp + w) = b
+					*(dp + w + 1) = *(sp + i + 1)
+					*(dp + w + 2) = *(sp + i + 2)
+					w += 3
+					i += 3
+				} else if (*(cp + b as I64) & CLS_FULLPATH) != 0u8 {
+					if w >= cap {
+						return -1
+					}
+					*(dp + w) = b
+					w += 1
+					i += 1
+				} else {
+					if w + 3 > cap {
+						return -1
+					}
+					let v = b as I64
+					*(dp + w) = b'%'
+					*(dp + w + 1) = *(hp + ((v >> 4) & 15))
+					*(dp + w + 2) = *(hp + (v & 15))
+					w += 3
+					i += 1
+				}
+			}
+		}
+	}
+	w
+}
+
+/// `@NoGC` writes full escaped path into `dp[pos..cap]`; returns updated pos or `-1` on overflow.
+// SAFETY: Caller guarantees `dp` has `cap` writable bytes, `cp` has 256, `hp` has 16.
+@NoGC
+unsafe fun WriteFullPathRawPtr(
+	dp: *U8,
+	pos: I64,
+	cap: I64,
+	p: String,
+	allowLeadingColon: Bool,
+	cp: *U8,
+	hp: *U8,
+) -> I64 {
+	let n = p.Len()
+	if n == 0 {
+		return pos
+	}
+	var w = pos
+	var seenSlash = false
+	fixed (p) {
+		// SAFETY: `p` is pinned for `n` bytes; every write checks `cap`.
+		unsafe {
+			let sp = p.AsPtr()
+			var i = 0
+			for i < n {
+				let b = *(sp + i)
+				if b == b'/' {
+					seenSlash = true
+					if w >= cap {
+						return -1
+					}
+					*(dp + w) = b
+					w += 1
+				} else if (b == b':' && !allowLeadingColon && !seenSlash) || (*(cp + b as I64) & CLS_FULLPATH) == 0u8 {
+					if w + 3 > cap {
+						return -1
+					}
+					let v = b as I64
+					*(dp + w) = b'%'
+					*(dp + w + 1) = *(hp + ((v >> 4) & 15))
+					*(dp + w + 2) = *(hp + (v & 15))
+					w += 3
+				} else {
+					if w >= cap {
+						return -1
+					}
+					*(dp + w) = b
+					w += 1
+				}
+				i += 1
+			}
+		}
+	}
+	w
+}
+
+/// Single-pass `@NoGC` serializer directly into `out[0..512]` (zero intermediate allocations!).
+/// Returns bytes written, or `-1` if output would exceed `out.Len()`.
+@NoGC
+fun FormatUrlToStack(u: Url, out: Slice[U8]) -> I64 {
+	let cap = out.Len()
+	let clsSl = URL_ASCII_CLS
+	let hexSl = HEX_UPPER_BYTES
+	let hexDecSl = HEX_DEC_LUT
+	var w: I64 = 0
+	fixed (out, clsSl, hexSl, hexDecSl) {
+		// SAFETY: `out`, `clsSl` (256), `hexSl` (16), and `hexDecSl` (256) are pinned; every write checks `cap`.
+		unsafe {
+			let dp = out.AsPtr()
+			let cp = clsSl.AsPtr()
+			let hp = hexSl.AsPtr()
+			let hdp = hexDecSl.AsPtr()
+			if u.scheme != "" {
+				w = WriteLowerRawPtr(dp, w, cap, u.scheme)
+				if w < 0 || w >= cap {
+					return -1
+				}
+				*(dp + w) = b':'
+				w += 1
+			}
+			if u.opaque != "" {
+				if w + u.opaque.Len() > cap {
+					return -1
+				}
+				w = CopyStrToPtr(dp, w, u.opaque)
+			} else {
+				let hasAuth = u.hasAuthority || u.host != "" || u.hasUser
+				if hasAuth {
+					if w + 2 > cap {
+						return -1
+					}
+					*(dp + w) = b'/'
+					*(dp + w + 1) = b'/'
+					w += 2
+					if u.hasUser || u.username != "" || u.hasPassword {
+						w = WriteMaskedRawPtr(dp, w, cap, u.username, CLS_USERINFO, false, cp, hp)
+						if w < 0 {
+							return -1
+						}
+						if u.hasPassword {
+							if w >= cap {
+								return -1
+							}
+							*(dp + w) = b':'
+							w += 1
+							w = WriteMaskedRawPtr(dp, w, cap, u.password, CLS_USERINFO, false, cp, hp)
+							if w < 0 {
+								return -1
+							}
+						}
+						if w >= cap {
+							return -1
+						}
+						*(dp + w) = b'@'
+						w += 1
+					}
+					if u.host != "" {
+						w = WriteHostRawPtr(dp, w, cap, u.host, cp, hp)
+						if w < 0 {
+							return -1
+						}
+					}
+					if u.port != "" {
+						if w + 1 + u.port.Len() > cap {
+							return -1
+						}
+						*(dp + w) = b':'
+						w += 1
+						w = CopyStrToPtr(dp, w, u.port)
+					}
+				}
+				if u.rawPath != "" && RawPathMatchesPath(u.rawPath, u.path) {
+					if hasAuth && u.rawPath.ByteAt(0) != b'/' {
+						if w >= cap {
+							return -1
+						}
+						*(dp + w) = b'/'
+						w += 1
+					}
+					w = WriteSanitizedRawPathPtr(dp, w, cap, u.rawPath, cp, hp, hdp)
+					if w < 0 {
+						return -1
+					}
+				} else {
+					let needLeadingSlash = hasAuth && u.path.Len() > 0 && u.path.ByteAt(0) != b'/'
+					if needLeadingSlash {
+						if w >= cap {
+							return -1
+						}
+						*(dp + w) = b'/'
+						w += 1
+					}
+					let allowLeadingColon = u.scheme != "" || hasAuth || needLeadingSlash
+					w = WriteFullPathRawPtr(dp, w, cap, u.path, allowLeadingColon, cp, hp)
+					if w < 0 {
+						return -1
+					}
+				}
+			}
+			if u.rawQuery != "" {
+				if w + 1 + u.rawQuery.Len() > cap {
+					return -1
+				}
+				*(dp + w) = b'?'
+				w += 1
+				w = CopyStrToPtr(dp, w, u.rawQuery)
+			}
+			if u.fragment != "" {
+				if w >= cap {
+					return -1
+				}
+				*(dp + w) = b'#'
+				w += 1
+				w = WriteMaskedRawPtr(dp, w, cap, u.fragment, CLS_FRAGMENT, false, cp, hp)
+				if w < 0 {
+					return -1
+				}
+			}
+		}
+	}
+	w
+}
+
 def Url {
 	/// Returns `true` if the URL specifies a scheme (e.g. `https`).
 	pub fun IsAbs(self) -> Bool {
@@ -728,7 +1374,6 @@ def Url {
 	}
 
 	/// Formats the host and optional port (`example.com:8080` or `[::1]:8080`).
-
 	pub fun HostPort(self) -> String {
 		if self.host == "" && self.port == "" {
 			return ""
@@ -746,7 +1391,6 @@ def Url {
 	}
 
 	/// Returns the explicit port number, or the standard port for `http`/`ws` (80), `https`/`wss` (443), `ftp` (21), or `0` if unknown.
-
 	pub fun EffectivePort(self) -> I64 {
 		if self.port != "" {
 			if let .Ok(p) = ValidatePort(self.port) {
@@ -766,13 +1410,11 @@ def Url {
 	}
 
 	/// Parses `self.rawQuery` into `Values`.
-
 	pub fun Query(self) -> Values ! UrlError {
 		ParseQuery(self.rawQuery)
 	}
 
 	/// Returns a copy of `self` with `rawQuery` set to `vals.Encode()`.
-
 	pub fun WithQuery(self, vals: Values) -> Url {
 		var next = self
 		next.rawQuery = vals.Encode()
@@ -780,17 +1422,16 @@ def Url {
 	}
 
 	/// Returns the encoded `path[?query]` suitable for an HTTP request line (defaults empty path to `"/"`).
-
 	pub fun RequestUri(self) -> String {
 		if self.opaque != "" {
 			if self.rawQuery == "" {
 				return self.opaque
 			}
-			let sb = StringBuilder.WithCapacity(self.opaque.Len() + 1 + self.rawQuery.Len())
-			sb.Append(self.opaque)
-			sb.AppendByte(b'?')
-			sb.Append(self.rawQuery)
-			return sb.Build()
+			let dst = List[U8].WithCapacity(self.opaque.Len() + 1 + self.rawQuery.Len())
+			dst.AppendSlice(self.opaque.Bytes())
+			dst.Push(b'?')
+			dst.AppendSlice(self.rawQuery.Bytes())
+			return String.FromBytes(dst.AsSlice())
 		}
 		var ep = if self.rawPath != "" && RawPathMatchesPath(self.rawPath, self.path) {
 			SanitizeRawPath(self.rawPath)
@@ -803,15 +1444,14 @@ def Url {
 		if self.rawQuery == "" {
 			return ep
 		}
-		let sb = StringBuilder.WithCapacity(ep.Len() + 1 + self.rawQuery.Len())
-		sb.Append(ep)
-		sb.AppendByte(b'?')
-		sb.Append(self.rawQuery)
-		sb.Build()
+		let dst = List[U8].WithCapacity(ep.Len() + 1 + self.rawQuery.Len())
+		dst.AppendSlice(ep.Bytes())
+		dst.Push(b'?')
+		dst.AppendSlice(self.rawQuery.Bytes())
+		String.FromBytes(dst.AsSlice())
 	}
 
 	/// Appends one or more path segments to `self.path`, cleaning `.` and `..` segments.
-
 	pub fun JoinPath(self, segments: List[String]) -> Url {
 		var next = self
 		if segments.Len() == 0 {
@@ -822,26 +1462,75 @@ def Url {
 		for seg in segments {
 			cap += seg.Len() + 1
 		}
+		if cap <= 510 {
+			// SAFETY: `stackBuf[0..w)` is completely written before `String.FromBytes` / `CleanPath` reads it.
+			let stackBuf: Array[U8, 512] = unsafe mem.Uninit[Array[U8, 512]]()
+			let bSl = stackBuf.AsSlice()
+			var w: I64 = 0
+			fixed (bSl) {
+				// SAFETY: `bSl` is pinned for 512 writable bytes and `cap <= 510` bounds all segment writes.
+				unsafe {
+					let dp = bSl.AsPtr()
+					if self.path.Len() > 0 {
+						w = CopyStrToPtr(dp, w, self.path)
+					}
+					for seg in segments {
+						let sn = seg.Len()
+						if sn == 0 {
+							continue
+						}
+						let segStartsSlash = seg.ByteAt(0) == b'/'
+						if !segStartsSlash && (w == 0 || !endsWithSlash) {
+							*(dp + w) = b'/'
+							w += 1
+						} else if endsWithSlash && segStartsSlash {
+							if sn > 1 {
+								fixed (seg) {
+									// SAFETY: `seg` is pinned for `sn` bytes; `w + sn - 1 <= cap <= 510`.
+									unsafe {
+										mem.Copy(dp + w, seg.AsPtr() + 1, sn - 1)
+									}
+								}
+								w += sn - 1
+							}
+							endsWithSlash = seg.ByteAt(sn - 1) == b'/'
+							continue
+						}
+						w = CopyStrToPtr(dp, w, seg)
+						endsWithSlash = seg.ByteAt(sn - 1) == b'/'
+					}
+				}
+			}
+			let joined = String.FromBytes(stackBuf.AsSlice()[0..w])
+			var cleaned = CleanPath(joined)
+			if (self.hasAuthority || self.host != "") && cleaned != "" && cleaned.ByteAt(0) != b'/' {
+				cleaned = "/" + cleaned
+			}
+			next.path = cleaned
+			next.rawPath = ""
+			return next
+		}
 		let sb = StringBuilder.WithCapacity(cap)
 		sb.Append(self.path)
 		for seg in segments {
-			if seg == "" {
+			let sn = seg.Len()
+			if sn == 0 {
 				continue
 			}
-			let segStartsSlash = seg.StartsWith("/")
+			let segStartsSlash = seg.ByteAt(0) == b'/'
 			if !segStartsSlash && (sb.Len() == 0 || !endsWithSlash) {
 				sb.AppendByte(b'/')
 			} else if endsWithSlash && segStartsSlash {
-				sb.Append(seg[1..seg.Len()])
-				endsWithSlash = seg.EndsWith("/")
+				sb.Append(seg[1..sn])
+				endsWithSlash = seg.ByteAt(sn - 1) == b'/'
 				continue
 			}
 			sb.Append(seg)
-			endsWithSlash = seg.EndsWith("/")
+			endsWithSlash = seg.ByteAt(sn - 1) == b'/'
 		}
 		let joined = sb.Build()
 		var cleaned = CleanPath(joined)
-		if (self.hasAuthority || self.host != "") && cleaned != "" && !cleaned.StartsWith("/") {
+		if (self.hasAuthority || self.host != "") && cleaned != "" && cleaned.ByteAt(0) != b'/' {
 			cleaned = "/" + cleaned
 		}
 		next.path = cleaned
@@ -850,7 +1539,6 @@ def Url {
 	}
 
 	/// Resolves a relative or absolute reference `refUrl` against base URL `self` per RFC 3986 §5.2.
-
 	pub fun Resolve(self, refUrl: Url) -> Url {
 		if refUrl.scheme != "" {
 			var out = refUrl
@@ -915,65 +1603,98 @@ def Url {
 		out
 	}
 
-	/// Serializes `self` back into a valid RFC 3986 URL string.
+	/// Appends the serialized RFC 3986 URL directly into `dst` without intermediate string allocations,
+	/// returning the number of bytes appended.
+	pub fun AppendTo(self, dst: List[U8]) -> I64 {
+		let startLen = dst.Len()
+		if self.path == "*" && self.scheme == "" && self.host == "" && self.rawQuery == "" && self.fragment == "" {
+			dst.Push(b'*')
+			return 1
+		}
+		// Fast single-pass `@NoGC` stack format + single `AppendSlice` for URLs fitting in 512 bytes.
+		// SAFETY: `stackBuf[0..w)` is completely written by `FormatUrlToStack` before slicing.
+		let stackBuf: Array[U8, 512] = unsafe mem.Uninit[Array[U8, 512]]()
+		let w = FormatUrlToStack(self, stackBuf.AsSlice())
+		if w >= 0 {
+			if w > 0 {
+				dst.AppendSlice(stackBuf.AsSlice()[0..w])
+			}
+			return w
+		}
+		let est = self.scheme.Len() + self.opaque.Len() + self.username.Len() + self.password.Len() +
+			self.host.Len() + self.port.Len() + self.path.Len() + self.rawQuery.Len() +
+			self.fragment.Len() + 12
+		dst.Reserve(est)
 
+		if self.scheme != "" {
+			AppendLowerAsciiInto(dst, self.scheme)
+			dst.Push(b':')
+		}
+		if self.opaque != "" {
+			dst.AppendSlice(self.opaque.Bytes())
+		} else {
+			let hasAuth = self.hasAuthority || self.host != "" || self.hasUser
+			if hasAuth {
+				dst.Push(b'/')
+				dst.Push(b'/')
+				if self.hasUser || self.username != "" || self.hasPassword {
+					AppendEscapedUserinfoInto(dst, self.username)
+					if self.hasPassword {
+						dst.Push(b':')
+						AppendEscapedUserinfoInto(dst, self.password)
+					}
+					dst.Push(b'@')
+				}
+				if self.host != "" {
+					AppendEscapedHostInto(dst, self.host)
+				}
+				if self.port != "" {
+					dst.Push(b':')
+					dst.AppendSlice(self.port.Bytes())
+				}
+			}
+			if self.rawPath != "" && RawPathMatchesPath(self.rawPath, self.path) {
+				if hasAuth && self.rawPath.ByteAt(0) != b'/' {
+					dst.Push(b'/')
+				}
+				AppendSanitizedRawPathInto(dst, self.rawPath)
+			} else {
+				let needLeadingSlash = hasAuth && self.path.Len() > 0 && self.path.ByteAt(0) != b'/'
+				if needLeadingSlash {
+					dst.Push(b'/')
+				}
+				let allowLeadingColon = self.scheme != "" || hasAuth || needLeadingSlash
+				AppendEscapedFullPathInto(dst, self.path, allowLeadingColon)
+			}
+		}
+		if self.rawQuery != "" {
+			dst.Push(b'?')
+			dst.AppendSlice(self.rawQuery.Bytes())
+		}
+		if self.fragment != "" {
+			dst.Push(b'#')
+			AppendEscapedFragmentInto(dst, self.fragment)
+		}
+		dst.Len() - startLen
+	}
+
+	/// Serializes `self` back into a valid RFC 3986 URL string.
 	pub fun ToString(self) -> String {
 		if self.path == "*" && self.scheme == "" && self.host == "" && self.rawQuery == "" && self.fragment == "" {
 			return "*"
 		}
-		let cap = self.scheme.Len() + self.opaque.Len() + self.username.Len() + self.password.Len() +
-			self.host.Len() + self.port.Len() + self.path.Len() + self.rawPath.Len() +
-			self.rawQuery.Len() + self.fragment.Len() + 12
-		let sb = StringBuilder.WithCapacity(cap)
-		if self.scheme != "" {
-			sb.Append(AsciiToLowerNeeded(self.scheme))
-			sb.AppendByte(b':')
+		// Single-allocation stack fast path covering all URLs fitting in 512 bytes (IPv6, mixed-case, escapes, opaque).
+		// SAFETY: `stackBuf[0..w)` is completely written by `FormatUrlToStack` before reading.
+		let stackBuf: Array[U8, 512] = unsafe mem.Uninit[Array[U8, 512]]()
+		let w = FormatUrlToStack(self, stackBuf.AsSlice())
+		if w >= 0 {
+			return String.FromBytes(stackBuf.AsSlice()[0..w])
 		}
-		if self.opaque != "" {
-			sb.Append(self.opaque)
-		} else {
-			let hasAuth = self.hasAuthority || self.host != "" || self.hasUser
-			if hasAuth {
-				sb.Append("//")
-				if self.hasUser || self.username != "" || self.hasPassword {
-					sb.Append(EscapeUserinfo(self.username))
-					if self.hasPassword {
-						sb.AppendByte(b':')
-						sb.Append(EscapeUserinfo(self.password))
-					}
-					sb.AppendByte(b'@')
-				}
-				if self.host != "" {
-					sb.Append(EscapeHost(self.host))
-				}
-				if self.port != "" {
-					sb.AppendByte(b':')
-					sb.Append(self.port)
-				}
-			}
-			if self.rawPath != "" && RawPathMatchesPath(self.rawPath, self.path) {
-				var rp = SanitizeRawPath(self.rawPath)
-				if hasAuth && rp != "" && !rp.StartsWith("/") {
-					rp = "/" + rp
-				}
-				sb.Append(rp)
-			} else {
-				var p = self.path
-				if hasAuth && p != "" && !p.StartsWith("/") {
-					p = "/" + p
-				}
-				let allowLeadingColon = self.scheme != "" || hasAuth
-				sb.Append(EscapeFullPath(p, allowLeadingColon))
-			}
-		}
-		if self.rawQuery != "" {
-			sb.AppendByte(b'?')
-			sb.Append(self.rawQuery)
-		}
-		if self.fragment != "" {
-			sb.AppendByte(b'#')
-			sb.Append(EscapeFragment(self.fragment))
-		}
-		sb.Build()
+		let est = self.scheme.Len() + self.opaque.Len() + self.username.Len() + self.password.Len() +
+			self.host.Len() + self.port.Len() + self.path.Len() + self.rawQuery.Len() +
+			self.fragment.Len() + 12
+		let dst = List[U8].WithCapacity(est)
+		_ = self.AppendTo(dst)
+		String.FromBytes(dst.AsSlice())
 	}
 }

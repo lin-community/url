@@ -6,21 +6,33 @@ Pure-Lin RFC 3986 URL, query string, percent-encoding, and `application/x-www-fo
 
 ## Features
 
-- **RFC 3986 URL parsing & serialization**: schemes, `username:password@` userinfo, IPv4/domain/IPv6 (`[::1]:8080`) authorities, strict numeric ports (whitespace ports such as `: 80` are rejected), paths, queries, fragments, opaque URIs (`mailto:`), and control-character/CRLF injection checks.
-- **Query & Form (`Values`)**: multi-value `ParseQuery` and `ParseForm` (`application/x-www-form-urlencoded`) with deterministic key-sorted `Encode()`.
-- **Percent-encoding**: `QueryEscape` / `QueryUnescape` (`+` as space) and `PathEscape` / `PathUnescape`; query/form codecs delegate to `std.encoding` over `Slice[U8]` with allocation-free safe fast paths, and hot parsing/formatting paths use native `s[a..b]` slices plus `WithCapacity` preallocation.
-- **Path & Reference resolution**: RFC 3986 §5.2 `Resolve`, §5.2.4 `CleanPath` (with zero-alloc fast path), `JoinPath`, and `RequestUri` for `std.http`.
-- **Fast pure-Lin internals**: `.rodata` ASCII character class lookup table (LUT) and `@NoGC` classification helpers keep scanning and encoding allocation-free on common inputs.
-- **Typed structured errors**: fallible APIs (`Parse`, `Query`, `ParseQuery`, `ParseForm`, `QueryUnescape`, `PathUnescape`) return `! UrlError` with `UrlErrorKind` (`InvalidInput`, `InvalidScheme`, `InvalidHost`, `InvalidPort`, `InvalidEncoding`, `InvalidPath`).
+- **RFC 3986 URL parsing & serialization**: single-pass `@NoGC` structural parser (`Parse`) with strict IPv6/port (`0..65535`)/userinfo/CRLF/SSRF-safe host extraction (`SafeHost`, `SafePublicHost`, `IsPrivateOrLoopbackHost`), plus single-allocation stack formatting (`ToString`) and zero-alloc `Url.AppendTo(dst)`.
+- **Query & Form (`Values`)**: multi-value batched `ParseQuery` / `ParseQueryInto` and `ParseForm` / `ParseFormInto` (`application/x-www-form-urlencoded`) with deterministic key-sorted `Encode()` and `EncodeInto(dst)`.
+- **Percent-encoding**: SIMD-accelerated `QueryEscape` / `QueryEscapeInto` / `QueryUnescape` / `QueryUnescapeInto` (`+` as space) and `PathEscape` / `PathEscapeInto` / `PathUnescape` / `PathUnescapeInto` using 256-entry `.rodata` classification & hex LUTs with zero-alloc safe fast paths.
+- **Path & Reference resolution**: RFC 3986 §5.2 `Resolve`, §5.2.4 `CleanPath` / `CleanPathInto` (single-alloc stack fast path + zero-alloc clean path), `JoinPath`, and `RequestUri` for `std.http`.
+- **Typed structured errors**: fallible APIs (`Parse`, `Query`, `ParseQuery`, `ParseQueryInto`, `ParseForm`, `ParseFormInto`, `QueryUnescape`, `QueryUnescapeInto`, `PathUnescape`, `PathUnescapeInto`) return `! UrlError` with `UrlErrorKind` (`InvalidInput`, `InvalidScheme`, `InvalidHost`, `InvalidPort`, `InvalidEncoding`, `InvalidPath`).
+
+## Benchmarks
+
+Apple Silicon (`aarch64-macos`), `Lin 0.22.0-rc.1` (`--opt speed`), mixed 8-URL suite & query/path/percent codecs:
+
+| Workload | `url 0.2.2` | `url 0.2.3` | Speedup | Python `3.15` `urllib.parse` | Go `1.27.5` `net/url` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `Parse` (8 mixed URLs, per URL) | 683.0 ns | **335.4 ns** | **2.04×** | 938.0 ns | 136.9 ns |
+| `Parse + ToString` (per URL) | 1,194.3 ns | **630.0 ns** | **1.90×** | 1,316.2 ns | 192.7 ns |
+| `Values.Encode` (8 pairs) | 2,274.0 ns | **1,445.1 ns** | **1.57×** | 3,895.0 ns | 271.8 ns |
+| `QueryEscape` (plain 51 B) | 75.5 ns | **21.7 ns** (`0 allocs`) | **3.48×** | 273.3 ns | 14.1 ns |
+| `QueryUnescape` (mixed UTF-8) | 418.4 ns | **195.0 ns** (`Into 173.5 ns`) | **2.15×** | 1,984.6 ns | 126.1 ns |
+| `CleanPath` (dirty dot-segments) | 722.8 ns | **209.7 ns** (`Into 149.6 ns`) | **3.45×** *(4.83× Into)* | 73.1 ns | 63.8 ns |
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/url" = "0.2.1"
+"lin-community/url" = "0.2.3"
 ```
 
-Requires Lin `>=0.22.0`.
+Requires Lin `>=0.22.0-rc.1`.
 
 ```bash
 lin fetch

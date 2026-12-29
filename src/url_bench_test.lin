@@ -101,3 +101,52 @@ fun BenchUrlQueryParseAndEncode(b: ^testing.Bench) {
 		}
 	}
 }
+
+@Bench
+fun BenchUrlAppendToZeroAlloc(b: ^testing.Bench) {
+	let u = match Parse("https://alice:s3cr3t@example.com:8443/api/v1/items%20list?sort=asc&limit=10#results") {
+		.Ok(v) => v
+		.Err(_) => Url{}
+	}
+	let dst = List[U8].WithCapacity(256)
+	b.SetBytes(83)
+	b.Iter { =>
+		dst.Clear()
+		b.Keep(u.AppendTo(dst))
+	}
+}
+
+@Bench
+fun BenchUrlCleanPathIntoZeroAlloc(b: ^testing.Bench) {
+	let path = "/api/v1/users/../orders/./2026/items/../../summary/"
+	let dst = List[U8].WithCapacity(128)
+	b.SetBytes(path.Len())
+	b.Iter { =>
+		dst.Clear()
+		b.Keep(CleanPathInto(path, dst))
+	}
+}
+
+@Bench
+fun BenchUrlQueryEscapeIntoZeroAlloc(b: ^testing.Bench) {
+	let s = "hello world! /api/v1/items?foo=bar&baz=你好世界 100%"
+	let dst = List[U8].WithCapacity(256)
+	b.SetBytes(s.Len())
+	b.Iter { =>
+		dst.Clear()
+		b.Keep(QueryEscapeInto(s, dst))
+	}
+}
+
+@Bench
+fun BenchUrlQueryUnescapeIntoZeroAlloc(b: ^testing.Bench) {
+	let s = QueryEscape("hello world! /api/v1/items?foo=bar&baz=你好世界 100%")
+	let dst = List[U8].WithCapacity(256)
+	b.SetBytes(s.Len())
+	b.Iter { =>
+		dst.Clear()
+		if let .Ok(n) = QueryUnescapeInto(s, dst) {
+			b.Keep(n)
+		}
+	}
+}
