@@ -41,7 +41,10 @@ jobs:
         run: lin fmt --check
 
       - name: Type check
-        run: lin check --deny-warnings
+        run: lin check --deny-warnings --include-tests
 
       - name: Run tests
         run: lin test --no-cache
+
+      - name: Run tests (--opt speed)
+        run: lin test --no-cache --opt speed

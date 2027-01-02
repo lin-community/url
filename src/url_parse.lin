@@ -1,0 +1,473 @@
+// Single-pass `@NoGC` RFC 3986 structural scanner and `Parse` implementation.
+
+// Bit flags for compact `UrlScanInfo.flags`.
+const URL_FLG_CTRL: U32 = 1u32
+const URL_FLG_FRAG_PCT: U32 = 2u32
+const URL_FLG_QUERY_SPACE: U32 = 4u32
+const URL_FLG_SCHEME_UPPER: U32 = 8u32
+const URL_FLG_HAS_AUTH: U32 = 16u32
+const URL_FLG_AUTH_SPACE: U32 = 32u32
+const URL_FLG_HOST_BRACKET: U32 = 64u32
+const URL_FLG_HOST_PCT: U32 = 128u32
+const URL_FLG_HOST_UPPER: U32 = 256u32
+const URL_FLG_HOST_INVALID: U32 = 512u32
+const URL_FLG_PATH_PCT: U32 = 1024u32
+const URL_FLG_PATH_UNSAFE: U32 = 2048u32
+const URL_FLG_USER_PCT: U32 = 4096u32
+const URL_FLG_USER_BACKSLASH: U32 = 8192u32
+
+struct UrlScanInfo {
+	flags: U32
+	schemeEnd: I64
+	authEnd: I64
+	qIdx: I64
+	hashIdx: I64
+	firstAt: I64
+	lastAt: I64
+	hostFirstColon: I64
+	hostLastColon: I64
+}
+
+@Inline
+@NoGC
+fun CtrlScanError() -> UrlScanInfo {
+	UrlScanInfo{
+		flags: URL_FLG_CTRL
+		schemeEnd: -1
+		authEnd: -1
+		qIdx: -1
+		hashIdx: -1
+		firstAt: -1
+		lastAt: -1
+		hostFirstColon: -1
+		hostLastColon: -1
+	}
+}
+
+/// True single-pass `@NoGC` structural URL scanner: visits every byte of `raw` at most once
+/// inside a single `fixed` block, enforcing global control-char rejection while locating all
+/// RFC 3986 component boundaries and fast-path cleanliness flags.
+@NoGC
+fun ScanUrlSinglePass(raw: String) -> UrlScanInfo {
+	let n = raw.Len()
+	var flags: U32 = 0u32
+	var schemeEnd: I64 = -1
+	var authEnd: I64 = -1
+	var qIdx: I64 = -1
+	var hashIdx: I64 = -1
+	var firstAt: I64 = -1
+	var lastAt: I64 = -1
+	var hostFirstColon: I64 = -1
+	var hostLastColon: I64 = -1
+
+	let clsSl = URL_ASCII_CLS
+	fixed (raw, clsSl) {
+		// SAFETY: `raw` is pinned for `n` readable bytes and `clsSl` has 256 entries indexed by `U8`.
+		unsafe {
+			let rp = raw.AsPtr()
+			let cp = clsSl.AsPtr()
+			var i = 0
+
+			// 1. Scan potential scheme prefix `[0..schemeEnd)`.
+			if n > 0 {
+				let c0 = *(rp + 0)
+				if c0 < 0x20u8 || c0 == 0x7Fu8 {
+					return CtrlScanError()
+				}
+				if c0 == b':' {
+					schemeEnd = 0
+					i = 1
+				} else if (*(cp + c0 as I64) & CLS_ALPHA) != 0u8 {
+					if c0 <= b'Z' {
+						flags = flags | URL_FLG_SCHEME_UPPER
+					}
+					var s = 1
+					for s < n {
+						let c = *(rp + s)
+						if c == b':' {
+							schemeEnd = s
+							i = s + 1
+							break
+						}
+						if c < 0x20u8 || c == 0x7Fu8 {
+							return CtrlScanError()
+						}
+						if (*(cp + c as I64) & (CLS_ALPHA | CLS_DIGIT)) != 0u8 {
+							if c >= b'A' && c <= b'Z' {
+								flags = flags | URL_FLG_SCHEME_UPPER
+							}
+						} else if c != b'+' && c != b'-' && c != b'.' {
+							// Not a scheme: reset `i = 0` so `[0..s)` is scanned as path/rest.
+							flags = flags & ~URL_FLG_SCHEME_UPPER
+							i = 0
+							break
+						}
+						s += 1
+					}
+					if schemeEnd < 0 {
+						flags = flags & ~URL_FLG_SCHEME_UPPER
+						i = 0
+					}
+				}
+			}
+
+			// 2. Optional `//authority` section.
+			if schemeEnd != 0 && n - i >= 2 && *(rp + i) == b'/' && *(rp + i + 1) == b'/' {
+				flags = flags | URL_FLG_HAS_AUTH
+				i += 2
+				for i < n {
+					let c = *(rp + i)
+					if c == b'/' || c == b'?' || c == b'#' {
+						break
+					}
+					if c < 0x20u8 || c == 0x7Fu8 {
+						return CtrlScanError()
+					}
+					if c == b' ' {
+						flags = flags | URL_FLG_AUTH_SPACE
+					} else if c == b'@' {
+						if firstAt < 0 {
+							firstAt = i
+						}
+						lastAt = i
+						if (flags & URL_FLG_HOST_PCT) != 0u32 {
+							flags = flags | URL_FLG_USER_PCT
+						}
+						if (flags & URL_FLG_HOST_INVALID) != 0u32 {
+							flags = flags | URL_FLG_USER_BACKSLASH
+						}
+						flags = flags & ~(URL_FLG_HOST_BRACKET | URL_FLG_HOST_PCT | URL_FLG_HOST_UPPER | URL_FLG_HOST_INVALID)
+						hostFirstColon = -1
+						hostLastColon = -1
+					} else if c == b'[' || c == b']' {
+						flags = flags | URL_FLG_HOST_BRACKET
+					} else if c == b':' {
+						if hostFirstColon < 0 {
+							hostFirstColon = i
+						}
+						hostLastColon = i
+					} else if c == b'%' {
+						flags = flags | URL_FLG_HOST_PCT
+					} else if c >= b'A' && c <= b'Z' {
+						flags = flags | URL_FLG_HOST_UPPER
+					} else if c == b'\\' || c == b'"' || c == b'<' || c == b'>' {
+						flags = flags | URL_FLG_HOST_INVALID
+					}
+					i += 1
+				}
+				authEnd = i
+			}
+
+			// 3. Path / opaque section until `?`, `#`, or end.
+			for i < n {
+				let c = *(rp + i)
+				if c == b'?' || c == b'#' {
+					break
+				}
+				if c < 0x20u8 || c == 0x7Fu8 {
+					return CtrlScanError()
+				}
+				if c == b'%' {
+					flags = flags | URL_FLG_PATH_PCT
+				} else if (*(cp + c as I64) & CLS_FULLPATH) == 0u8 {
+					flags = flags | URL_FLG_PATH_UNSAFE
+				}
+				i += 1
+			}
+
+			// 4. Optional `?query` section until `#` or end.
+			if i < n && *(rp + i) == b'?' {
+				qIdx = i
+				i += 1
+				for i < n {
+					let c = *(rp + i)
+					if c == b'#' {
+						break
+					}
+					if c < 0x20u8 || c == 0x7Fu8 {
+						return CtrlScanError()
+					}
+					if c == b' ' {
+						flags = flags | URL_FLG_QUERY_SPACE
+					}
+					i += 1
+				}
+			}
+
+			// 5. Optional `#fragment` section until end.
+			if i < n && *(rp + i) == b'#' {
+				hashIdx = i
+				i += 1
+				for i < n {
+					let c = *(rp + i)
+					if c < 0x20u8 || c == 0x7Fu8 {
+						return CtrlScanError()
+					}
+					if c == b'%' {
+						flags = flags | URL_FLG_FRAG_PCT
+					}
+					i += 1
+				}
+			}
+		}
+	}
+
+	UrlScanInfo{
+		flags: flags
+		schemeEnd: schemeEnd
+		authEnd: authEnd
+		qIdx: qIdx
+		hashIdx: hashIdx
+		firstAt: firstAt
+		lastAt: lastAt
+		hostFirstColon: hostFirstColon
+		hostLastColon: hostLastColon
+	}
+}
+
+/// Parses an absolute or relative RFC 3986 URL / URI reference.
+pub fun Parse(raw: String) -> Url ! UrlError {
+	let n = raw.Len()
+	if n == 0 {
+		return .Ok(Url{})
+	}
+	if n == 1 && raw.ByteAt(0) == b'*' {
+		return .Ok(Url{ path: "*" })
+	}
+
+	let info = ScanUrlSinglePass(raw)
+	let flg = info.flags
+	if (flg & URL_FLG_CTRL) != 0u32 {
+		return .Err(UrlError.New(.InvalidInput, "invalid control character in URL"))
+	}
+
+	let fragEnd = if info.hashIdx >= 0 { info.hashIdx } else { n }
+	let fragment = if info.hashIdx >= 0 {
+		let fragRaw = raw[info.hashIdx + 1..n]
+		if (flg & URL_FLG_FRAG_PCT) != 0u32 {
+			try PathUnescape(fragRaw)
+		} else {
+			fragRaw
+		}
+	} else {
+		""
+	}
+
+	if info.schemeEnd == 0 {
+		return .Err(UrlError.New(.InvalidScheme, "missing protocol scheme"))
+	}
+	let scheme = if info.schemeEnd > 0 {
+		let rawScheme = raw[0..info.schemeEnd]
+		if (flg & URL_FLG_SCHEME_UPPER) != 0u32 {
+			LowerSchemeFast(rawScheme)
+		} else {
+			rawScheme
+		}
+	} else {
+		""
+	}
+
+	let restStart = if info.schemeEnd > 0 {
+		info.schemeEnd + 1
+	} else {
+		0
+	}
+	let restEnd = if info.qIdx >= 0 { info.qIdx } else { fragEnd }
+
+	var rawQuery = ""
+	if info.qIdx >= 0 {
+		if (flg & URL_FLG_QUERY_SPACE) != 0u32 {
+			return .Err(UrlError.New(.InvalidInput, "invalid space in query"))
+		}
+		rawQuery = raw[info.qIdx + 1..fragEnd]
+	}
+
+	if scheme == "" && restEnd > restStart && raw.ByteAt(restStart) != b'/' {
+		let rest = raw[restStart..restEnd]
+		let segEnd = IndexOfByte(rest, b'/')
+		let firstSeg = if segEnd >= 0 { rest[0..segEnd] } else { rest }
+		if IndexOfByte(firstSeg, b':') >= 0 {
+			return .Err(UrlError.New(.InvalidPath, "first path segment in URL cannot contain colon"))
+		}
+	}
+
+	if (flg & URL_FLG_HAS_AUTH) != 0u32 {
+		if (flg & URL_FLG_AUTH_SPACE) != 0u32 {
+			return .Err(UrlError.New(.InvalidInput, "invalid space in authority"))
+		}
+		let authStart = restStart + 2
+		let authEnd = info.authEnd
+
+		var hasUser = false
+		var hasPassword = false
+		var username = ""
+		var password = ""
+		var hostStart = authStart
+
+		if info.lastAt >= 0 {
+			hasUser = true
+			if info.firstAt != info.lastAt {
+				return .Err(UrlError.New(.InvalidInput, "unescaped '@' in userinfo"))
+			}
+			let userinfo = raw[authStart..info.lastAt]
+			hostStart = info.lastAt + 1
+			let colonIdx = IndexOfByte(userinfo, b':')
+			let userHasPct = (flg & URL_FLG_USER_PCT) != 0u32
+			if colonIdx >= 0 {
+				hasPassword = true
+				let rawUser = userinfo[0..colonIdx]
+				let rawPass = userinfo[colonIdx + 1..userinfo.Len()]
+				if userHasPct {
+					username = try PathUnescape(rawUser)
+					password = try PathUnescape(rawPass)
+					_ = try ValidateUserinfo(username)
+					_ = try ValidateUserinfo(password)
+				} else {
+					if (flg & URL_FLG_USER_BACKSLASH) != 0u32 {
+						_ = try ValidateUserinfo(rawUser)
+						_ = try ValidateUserinfo(rawPass)
+					}
+					username = rawUser
+					password = rawPass
+				}
+			} else {
+				if userHasPct {
+					username = try PathUnescape(userinfo)
+					_ = try ValidateUserinfo(username)
+				} else {
+					if (flg & URL_FLG_USER_BACKSLASH) != 0u32 {
+						_ = try ValidateUserinfo(userinfo)
+					}
+					username = userinfo
+				}
+			}
+		}
+
+		var host = ""
+		var port = ""
+		let hostportLen = authEnd - hostStart
+
+		if hostportLen > 0 && raw.ByteAt(hostStart) == b'[' {
+			let hostport = raw[hostStart..authEnd]
+			let closeIdx = IndexOfByte(hostport, b']')
+			if closeIdx < 0 {
+				return .Err(UrlError.New(.InvalidHost, "missing closing ']' in IPv6 host"))
+			}
+			let inner = hostport[1..closeIdx]
+			if inner.Len() == 0 || IndexOfByte(inner, b':') < 0 {
+				return .Err(UrlError.New(.InvalidHost, "invalid IPv6 host literal"))
+			}
+			_ = try ValidateRawIpv6BracketContent(inner)
+			host = AsciiToLowerNeeded(try PathUnescape(inner))
+			_ = try ValidateHost(host, true)
+			let tail = hostport[closeIdx + 1..hostport.Len()]
+			if tail.Len() > 0 {
+				if !tail.StartsWith(":") {
+					return .Err(UrlError.New(.InvalidHost, "unexpected characters after IPv6 host"))
+				}
+				port = tail[1..tail.Len()]
+				_ = try ValidatePort(port)
+			}
+		} else {
+			if (flg & URL_FLG_HOST_BRACKET) != 0u32 {
+				return .Err(UrlError.New(.InvalidHost, "invalid bracket in host"))
+			}
+			if info.hostFirstColon >= 0 {
+				if info.hostFirstColon != info.hostLastColon {
+					return .Err(UrlError.New(.InvalidHost, "IPv6 host must be enclosed in '[' and ']'"))
+				}
+				let rawHost = raw[hostStart..info.hostFirstColon]
+				port = raw[info.hostFirstColon + 1..authEnd]
+				if (flg & URL_FLG_HOST_PCT) != 0u32 {
+					host = AsciiToLowerNeeded(try PathUnescape(rawHost))
+					_ = try ValidateHost(host, false)
+				} else {
+					if (flg & URL_FLG_HOST_INVALID) != 0u32 {
+						return .Err(UrlError.New(.InvalidHost, "invalid character in host"))
+					}
+					host = if (flg & URL_FLG_HOST_UPPER) != 0u32 {
+						AsciiToLowerNeeded(rawHost)
+					} else {
+						rawHost
+					}
+				}
+				_ = try ValidatePort(port)
+				if host == "" && port != "" {
+					return .Err(UrlError.New(.InvalidHost, "port specified without host"))
+				}
+			} else {
+				let rawHost = raw[hostStart..authEnd]
+				if (flg & URL_FLG_HOST_PCT) != 0u32 {
+					host = AsciiToLowerNeeded(try PathUnescape(rawHost))
+					_ = try ValidateHost(host, false)
+				} else {
+					if (flg & URL_FLG_HOST_INVALID) != 0u32 {
+						return .Err(UrlError.New(.InvalidHost, "invalid character in host"))
+					}
+					host = if (flg & URL_FLG_HOST_UPPER) != 0u32 {
+						AsciiToLowerNeeded(rawHost)
+					} else {
+						rawHost
+					}
+				}
+			}
+		}
+
+		let rawPathSlice = raw[authEnd..restEnd]
+		let decodedPath = if (flg & URL_FLG_PATH_PCT) != 0u32 {
+			try PathUnescape(rawPathSlice)
+		} else {
+			rawPathSlice
+		}
+		let cleanRawPath = if (flg & URL_FLG_PATH_UNSAFE) != 0u32 {
+			SanitizeRawPath(rawPathSlice)
+		} else {
+			rawPathSlice
+		}
+		return .Ok(Url{
+			scheme: scheme
+			hasAuthority: true
+			hasUser: hasUser
+			hasPassword: hasPassword
+			username: username
+			password: password
+			host: host
+			port: port
+			path: decodedPath
+			rawPath: cleanRawPath
+			rawQuery: rawQuery
+			fragment: fragment
+		})
+	}
+
+	let rest = raw[restStart..restEnd]
+	if scheme != "" && rest != "" && rest.ByteAt(0) != b'/' {
+		if IndexOfByte(rest, b' ') >= 0 {
+			return .Err(UrlError.New(.InvalidInput, "invalid space in opaque URL"))
+		}
+		return .Ok(Url{
+			scheme: scheme
+			opaque: rest
+			rawQuery: rawQuery
+			fragment: fragment
+		})
+	}
+
+	let decodedPath = if (flg & URL_FLG_PATH_PCT) != 0u32 {
+		try PathUnescape(rest)
+	} else {
+		rest
+	}
+	let cleanRawPath = if (flg & URL_FLG_PATH_UNSAFE) != 0u32 {
+		SanitizeRawPath(rest)
+	} else {
+		rest
+	}
+	.Ok(Url{
+		scheme: scheme
+		path: decodedPath
+		rawPath: cleanRawPath
+		rawQuery: rawQuery
+		fragment: fragment
+	})
+}

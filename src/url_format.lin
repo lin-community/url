@@ -1,0 +1,456 @@
+// Single-pass `@NoGC` stack URL serializer and `Url.AppendTo` / `Url.ToString`.
+
+import core.mem as mem
+
+/// `@NoGC` helper copying `src` into `dst[pos..pos+src.Len()]`.
+// SAFETY: Caller guarantees `dst + pos` has at least `src.Len()` writable bytes.
+@Inline
+@NoGC
+unsafe fun CopyStrToPtr(dst: *U8, pos: I64, src: String) -> I64 {
+	let n = src.Len()
+	if n == 0 {
+		return pos
+	}
+	fixed (src) {
+		// SAFETY: Caller guarantees `dst + pos` has at least `n` writable bytes; `src` is pinned for `n` bytes.
+		unsafe {
+			mem.Copy(dst + pos, src.AsPtr(), n)
+		}
+	}
+	pos + n
+}
+
+/// `@NoGC` writes `s` lowercased into `dp[pos..cap]`; returns updated pos or `-1` on overflow.
+// SAFETY: Caller guarantees `dp` has `cap` writable bytes.
+@NoGC
+unsafe fun WriteLowerRawPtr(dp: *U8, pos: I64, cap: I64, s: String) -> I64 {
+	let n = s.Len()
+	if n == 0 {
+		return pos
+	}
+	if pos + n > cap {
+		return -1
+	}
+	fixed (s) {
+		// SAFETY: `s` is pinned for `n` readable bytes; `pos + n <= cap` bounds `dp`.
+		unsafe {
+			let sp = s.AsPtr()
+			var i = 0
+			for i < n {
+				let b = *(sp + i)
+				*(dp + pos + i) = if b >= b'A' && b <= b'Z' { b + 32u8 } else { b }
+				i += 1
+			}
+		}
+	}
+	pos + n
+}
+
+/// `@NoGC` writes escaped host (with `[...]` for IPv6) into `dp[pos..cap]` in a single pin;
+/// returns updated pos or `-1` on overflow.
+// SAFETY: Caller guarantees `dp` has `cap` writable bytes, `cp` has 256 entries, `hp` has 16 entries.
+@NoGC
+unsafe fun WriteHostRawPtr(dp: *U8, pos: I64, cap: I64, host: String, cp: *U8, hp: *U8) -> I64 {
+	let n = host.Len()
+	if n == 0 {
+		return pos
+	}
+	var w = pos
+	fixed (host) {
+		// SAFETY: `host` is pinned for `n` readable bytes; every write checks `cap`.
+		unsafe {
+			let sp = host.AsPtr()
+			let mask = CLS_UNRESERVED | CLS_SUBDELIM
+			var isV6 = false
+			var i = 0
+			for i < n {
+				let b = *(sp + i)
+				if b == b':' {
+					isV6 = true
+					break
+				}
+				if (*(cp + b as I64) & mask) != 0u8 {
+					if w >= cap {
+						return -1
+					}
+					*(dp + w) = b
+					w += 1
+				} else {
+					if w + 3 > cap {
+						return -1
+					}
+					let v = b as I64
+					*(dp + w) = b'%'
+					*(dp + w + 1) = *(hp + ((v >> 4) & 15))
+					*(dp + w + 2) = *(hp + (v & 15))
+					w += 3
+				}
+				i += 1
+			}
+			if isV6 {
+				w = pos
+				if w >= cap {
+					return -1
+				}
+				*(dp + w) = b'['
+				w += 1
+				i = 0
+				for i < n {
+					let b = *(sp + i)
+					if b == b':' || (*(cp + b as I64) & mask) != 0u8 {
+						if w >= cap {
+							return -1
+						}
+						*(dp + w) = b
+						w += 1
+					} else {
+						if w + 3 > cap {
+							return -1
+						}
+						let v = b as I64
+						*(dp + w) = b'%'
+						*(dp + w + 1) = *(hp + ((v >> 4) & 15))
+						*(dp + w + 2) = *(hp + (v & 15))
+						w += 3
+					}
+					i += 1
+				}
+				if w >= cap {
+					return -1
+				}
+				*(dp + w) = b']'
+				w += 1
+			}
+		}
+	}
+	w
+}
+
+/// `@NoGC` writes sanitized raw path into `dp[pos..cap]`; returns updated pos or `-1` on overflow.
+// SAFETY: Caller guarantees `dp` has `cap` writable bytes, `cp` has 256, `hp` has 16, `hexDec` has 256.
+@NoGC
+unsafe fun WriteSanitizedRawPathPtr(dp: *U8, pos: I64, cap: I64, raw: String, cp: *U8, hp: *U8, hexDec: *I8) -> I64 {
+	let n = raw.Len()
+	if n == 0 {
+		return pos
+	}
+	var w = pos
+	fixed (raw) {
+		// SAFETY: `raw` is pinned for `n` bytes; every write checks `cap`.
+		unsafe {
+			let sp = raw.AsPtr()
+			var i = 0
+			for i < n {
+				let b = *(sp + i)
+				if b == b'%' && i + 2 < n && *(hexDec + *(sp + i + 1) as I64) >= 0i8 &&
+						*(hexDec + *(sp + i + 2) as I64) >= 0i8 {
+					if w + 3 > cap {
+						return -1
+					}
+					*(dp + w) = b
+					*(dp + w + 1) = *(sp + i + 1)
+					*(dp + w + 2) = *(sp + i + 2)
+					w += 3
+					i += 3
+				} else if (*(cp + b as I64) & CLS_FULLPATH) != 0u8 {
+					if w >= cap {
+						return -1
+					}
+					*(dp + w) = b
+					w += 1
+					i += 1
+				} else {
+					if w + 3 > cap {
+						return -1
+					}
+					let v = b as I64
+					*(dp + w) = b'%'
+					*(dp + w + 1) = *(hp + ((v >> 4) & 15))
+					*(dp + w + 2) = *(hp + (v & 15))
+					w += 3
+					i += 1
+				}
+			}
+		}
+	}
+	w
+}
+
+/// `@NoGC` writes full escaped path into `dp[pos..cap]`; returns updated pos or `-1` on overflow.
+// SAFETY: Caller guarantees `dp` has `cap` writable bytes, `cp` has 256, `hp` has 16.
+@NoGC
+unsafe fun WriteFullPathRawPtr(
+	dp: *U8,
+	pos: I64,
+	cap: I64,
+	p: String,
+	allowLeadingColon: Bool,
+	cp: *U8,
+	hp: *U8,
+) -> I64 {
+	let n = p.Len()
+	if n == 0 {
+		return pos
+	}
+	var w = pos
+	var seenSlash = false
+	fixed (p) {
+		// SAFETY: `p` is pinned for `n` bytes; every write checks `cap`.
+		unsafe {
+			let sp = p.AsPtr()
+			var i = 0
+			for i < n {
+				let b = *(sp + i)
+				if b == b'/' {
+					seenSlash = true
+					if w >= cap {
+						return -1
+					}
+					*(dp + w) = b
+					w += 1
+				} else if (b == b':' && !allowLeadingColon && !seenSlash) || (*(cp + b as I64) & CLS_FULLPATH) == 0u8 {
+					if w + 3 > cap {
+						return -1
+					}
+					let v = b as I64
+					*(dp + w) = b'%'
+					*(dp + w + 1) = *(hp + ((v >> 4) & 15))
+					*(dp + w + 2) = *(hp + (v & 15))
+					w += 3
+				} else {
+					if w >= cap {
+						return -1
+					}
+					*(dp + w) = b
+					w += 1
+				}
+				i += 1
+			}
+		}
+	}
+	w
+}
+
+/// Single-pass `@NoGC` serializer directly into `out[0..512]` (zero intermediate allocations).
+/// Returns bytes written, or `-1` if output would exceed `out.Len()`.
+@NoGC
+fun FormatUrlToStack(u: Url, out: Slice[U8]) -> I64 {
+	let cap = out.Len()
+	let clsSl = URL_ASCII_CLS
+	let hexSl = HEX_UPPER_BYTES
+	let hexDecSl = HEX_DEC_LUT
+	var w: I64 = 0
+	fixed (out, clsSl, hexSl, hexDecSl) {
+		// SAFETY: `out`, `clsSl` (256), `hexSl` (16), and `hexDecSl` (256) are pinned; every write checks `cap`.
+		unsafe {
+			let dp = out.AsPtr()
+			let cp = clsSl.AsPtr()
+			let hp = hexSl.AsPtr()
+			let hdp = hexDecSl.AsPtr()
+			if u.scheme != "" {
+				w = WriteLowerRawPtr(dp, w, cap, u.scheme)
+				if w < 0 || w >= cap {
+					return -1
+				}
+				*(dp + w) = b':'
+				w += 1
+			}
+			if u.opaque != "" {
+				if w + u.opaque.Len() > cap {
+					return -1
+				}
+				w = CopyStrToPtr(dp, w, u.opaque)
+			} else {
+				let hasAuth = u.hasAuthority || u.host != "" || u.hasUser
+				if hasAuth {
+					if w + 2 > cap {
+						return -1
+					}
+					*(dp + w) = b'/'
+					*(dp + w + 1) = b'/'
+					w += 2
+					if u.hasUser || u.username != "" || u.hasPassword {
+						w = WriteMaskedRawPtr(dp, w, cap, u.username, CLS_USERINFO, false, cp, hp)
+						if w < 0 {
+							return -1
+						}
+						if u.hasPassword {
+							if w >= cap {
+								return -1
+							}
+							*(dp + w) = b':'
+							w += 1
+							w = WriteMaskedRawPtr(dp, w, cap, u.password, CLS_USERINFO, false, cp, hp)
+							if w < 0 {
+								return -1
+							}
+						}
+						if w >= cap {
+							return -1
+						}
+						*(dp + w) = b'@'
+						w += 1
+					}
+					if u.host != "" {
+						w = WriteHostRawPtr(dp, w, cap, u.host, cp, hp)
+						if w < 0 {
+							return -1
+						}
+					}
+					if u.port != "" {
+						if w + 1 + u.port.Len() > cap {
+							return -1
+						}
+						*(dp + w) = b':'
+						w += 1
+						w = CopyStrToPtr(dp, w, u.port)
+					}
+				}
+				if u.rawPath != "" && RawPathMatchesPath(u.rawPath, u.path) {
+					if hasAuth && u.rawPath.ByteAt(0) != b'/' {
+						if w >= cap {
+							return -1
+						}
+						*(dp + w) = b'/'
+						w += 1
+					}
+					w = WriteSanitizedRawPathPtr(dp, w, cap, u.rawPath, cp, hp, hdp)
+					if w < 0 {
+						return -1
+					}
+				} else {
+					let needLeadingSlash = hasAuth && u.path.Len() > 0 && u.path.ByteAt(0) != b'/'
+					if needLeadingSlash {
+						if w >= cap {
+							return -1
+						}
+						*(dp + w) = b'/'
+						w += 1
+					}
+					let allowLeadingColon = u.scheme != "" || hasAuth || needLeadingSlash
+					w = WriteFullPathRawPtr(dp, w, cap, u.path, allowLeadingColon, cp, hp)
+					if w < 0 {
+						return -1
+					}
+				}
+			}
+			if u.rawQuery != "" {
+				if w + 1 + u.rawQuery.Len() > cap {
+					return -1
+				}
+				*(dp + w) = b'?'
+				w += 1
+				w = CopyStrToPtr(dp, w, u.rawQuery)
+			}
+			if u.fragment != "" {
+				if w >= cap {
+					return -1
+				}
+				*(dp + w) = b'#'
+				w += 1
+				w = WriteMaskedRawPtr(dp, w, cap, u.fragment, CLS_FRAGMENT, false, cp, hp)
+				if w < 0 {
+					return -1
+				}
+			}
+		}
+	}
+	w
+}
+
+def Url {
+	/// Appends the serialized RFC 3986 URL directly into `dst` without intermediate string allocations,
+	/// returning the number of bytes appended.
+	pub fun AppendTo(self, dst: List[U8]) -> I64 {
+		let startLen = dst.Len()
+		if self.path == "*" && self.scheme == "" && self.host == "" && self.rawQuery == "" && self.fragment == "" {
+			dst.Push(b'*')
+			return 1
+		}
+		// Fast single-pass `@NoGC` stack format + single `AppendSlice` for URLs fitting in 512 bytes.
+		// SAFETY: `stackBuf[0..w)` is completely written by `FormatUrlToStack` before slicing.
+		let stackBuf: Array[U8, 512] = unsafe mem.Uninit[Array[U8, 512]]()
+		let w = FormatUrlToStack(self, stackBuf.AsSlice())
+		if w >= 0 {
+			if w > 0 {
+				dst.AppendSlice(stackBuf.AsSlice()[0..w])
+			}
+			return w
+		}
+		let est = self.scheme.Len() + self.opaque.Len() + self.username.Len() + self.password.Len() +
+			self.host.Len() + self.port.Len() + self.path.Len() + self.rawQuery.Len() +
+			self.fragment.Len() + 12
+		dst.Reserve(est)
+
+		if self.scheme != "" {
+			AppendLowerAsciiInto(dst, self.scheme)
+			dst.Push(b':')
+		}
+		if self.opaque != "" {
+			dst.AppendSlice(self.opaque.Bytes())
+		} else {
+			let hasAuth = self.hasAuthority || self.host != "" || self.hasUser
+			if hasAuth {
+				dst.Push(b'/')
+				dst.Push(b'/')
+				if self.hasUser || self.username != "" || self.hasPassword {
+					AppendEscapedUserinfoInto(dst, self.username)
+					if self.hasPassword {
+						dst.Push(b':')
+						AppendEscapedUserinfoInto(dst, self.password)
+					}
+					dst.Push(b'@')
+				}
+				if self.host != "" {
+					AppendEscapedHostInto(dst, self.host)
+				}
+				if self.port != "" {
+					dst.Push(b':')
+					dst.AppendSlice(self.port.Bytes())
+				}
+			}
+			if self.rawPath != "" && RawPathMatchesPath(self.rawPath, self.path) {
+				if hasAuth && self.rawPath.ByteAt(0) != b'/' {
+					dst.Push(b'/')
+				}
+				AppendSanitizedRawPathInto(dst, self.rawPath)
+			} else {
+				let needLeadingSlash = hasAuth && self.path.Len() > 0 && self.path.ByteAt(0) != b'/'
+				if needLeadingSlash {
+					dst.Push(b'/')
+				}
+				let allowLeadingColon = self.scheme != "" || hasAuth || needLeadingSlash
+				AppendEscapedFullPathInto(dst, self.path, allowLeadingColon)
+			}
+		}
+		if self.rawQuery != "" {
+			dst.Push(b'?')
+			dst.AppendSlice(self.rawQuery.Bytes())
+		}
+		if self.fragment != "" {
+			dst.Push(b'#')
+			AppendEscapedFragmentInto(dst, self.fragment)
+		}
+		dst.Len() - startLen
+	}
+
+	/// Serializes `self` back into a valid RFC 3986 URL string.
+	pub fun ToString(self) -> String {
+		if self.path == "*" && self.scheme == "" && self.host == "" && self.rawQuery == "" && self.fragment == "" {
+			return "*"
+		}
+		// Single-allocation stack fast path covering all URLs fitting in 512 bytes (IPv6, mixed-case, escapes, opaque).
+		// SAFETY: `stackBuf[0..w)` is completely written by `FormatUrlToStack` before reading.
+		let stackBuf: Array[U8, 512] = unsafe mem.Uninit[Array[U8, 512]]()
+		let w = FormatUrlToStack(self, stackBuf.AsSlice())
+		if w >= 0 {
+			return String.FromBytes(stackBuf.AsSlice()[0..w])
+		}
+		let est = self.scheme.Len() + self.opaque.Len() + self.username.Len() + self.password.Len() +
+			self.host.Len() + self.port.Len() + self.path.Len() + self.rawQuery.Len() +
+			self.fragment.Len() + 12
+		let dst = List[U8].WithCapacity(est)
+		_ = self.AppendTo(dst)
+		String.FromBytes(dst.AsSlice())
+	}
+}

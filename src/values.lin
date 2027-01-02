@@ -115,10 +115,6 @@ def Values {
 		if nKeys == 0 {
 			return ""
 		}
-		let ks = self.entries.Keys()
-		if ks.Len() > 1 {
-			ks.Sort()
-		}
 		// Single-allocation stack fast path when encoded output fits in 512 bytes.
 		// SAFETY: `stackBuf[0..w)` is completely written before `String.FromBytes` reads it.
 		let stackBuf: Array[U8, 512] = unsafe mem.Uninit[Array[U8, 512]]()
@@ -128,41 +124,102 @@ def Values {
 		var w: I64 = 0
 		var overflow = false
 		var first = true
-		for k in ks {
-			if let .Some(vs) = self.entries.Get(k) {
-				for v in vs {
-					fixed (bSl, clsSl, hexSl) {
-						// SAFETY: `bSl` is pinned for 512 bytes, `clsSl` for 256, `hexSl` for 16; `WriteMaskedRawPtr` bounds-checks `512`.
-						unsafe {
-							let dp = bSl.AsPtr()
-							let cp = clsSl.AsPtr()
-							let hp = hexSl.AsPtr()
-							if !first {
-								if w >= 512 {
-									overflow = true
-								} else {
+
+		if nKeys <= 16 {
+			// Zero-alloc stack collection + insertion sort avoids `entries.Keys()` heap list & re-hashing.
+			var keyArr: Array[String, 16] = Array.Zero()
+			var valArr: Array[?List[String], 16] = Array.Zero()
+			var count = 0
+			for k, vs in self.entries {
+				var j = count
+				for j > 0 && keyArr[j - 1] > k {
+					keyArr[j] = keyArr[j - 1]
+					valArr[j] = valArr[j - 1]
+					j -= 1
+				}
+				keyArr[j] = k
+				valArr[j] = .Some(vs)
+				count += 1
+			}
+			fixed (bSl, clsSl, hexSl) {
+				// SAFETY: `bSl` is pinned for 512 bytes, `clsSl` for 256, `hexSl` for 16; every write checks `512`.
+				unsafe {
+					let dp = bSl.AsPtr()
+					let cp = clsSl.AsPtr()
+					let hp = hexSl.AsPtr()
+					var i = 0
+					for i < count && !overflow {
+						let k = keyArr[i]
+						if let .Some(vs) = valArr[i] {
+							for v in vs {
+								if !first {
+									if w >= 512 {
+										overflow = true
+										break
+									}
 									*(dp + w) = b'&'
 									w += 1
 								}
-							}
-							first = false
-							if !overflow {
+								first = false
 								w = WriteMaskedRawPtr(dp, w, 512, k, CLS_UNRESERVED, true, cp, hp)
 								if w < 0 || w >= 512 {
 									overflow = true
-								} else {
-									*(dp + w) = b'='
-									w += 1
-									w = WriteMaskedRawPtr(dp, w, 512, v, CLS_UNRESERVED, true, cp, hp)
-									if w < 0 {
-										overflow = true
-									}
+									break
+								}
+								*(dp + w) = b'='
+								w += 1
+								w = WriteMaskedRawPtr(dp, w, 512, v, CLS_UNRESERVED, true, cp, hp)
+								if w < 0 {
+									overflow = true
+									break
 								}
 							}
 						}
+						i += 1
 					}
-					if overflow {
-						break
+				}
+			}
+			if !overflow {
+				return String.FromBytes(stackBuf.AsSlice()[0..w])
+			}
+			let dst = List[U8].WithCapacity(nKeys * 24 + 64)
+			_ = self.EncodeInto(dst)
+			return String.FromBytes(dst.AsSlice())
+		}
+
+		let ks = self.entries.Keys()
+		ks.Sort()
+		for k in ks {
+			if let .Some(vs) = self.entries.Get(k) {
+				fixed (bSl, clsSl, hexSl) {
+					// SAFETY: `bSl` is pinned for 512 bytes, `clsSl` for 256, `hexSl` for 16; `WriteMaskedRawPtr` bounds-checks `512`.
+					unsafe {
+						let dp = bSl.AsPtr()
+						let cp = clsSl.AsPtr()
+						let hp = hexSl.AsPtr()
+						for v in vs {
+							if !first {
+								if w >= 512 {
+									overflow = true
+									break
+								}
+								*(dp + w) = b'&'
+								w += 1
+							}
+							first = false
+							w = WriteMaskedRawPtr(dp, w, 512, k, CLS_UNRESERVED, true, cp, hp)
+							if w < 0 || w >= 512 {
+								overflow = true
+								break
+							}
+							*(dp + w) = b'='
+							w += 1
+							w = WriteMaskedRawPtr(dp, w, 512, v, CLS_UNRESERVED, true, cp, hp)
+							if w < 0 {
+								overflow = true
+								break
+							}
+						}
 					}
 				}
 			}

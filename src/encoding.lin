@@ -1,4 +1,4 @@
-// RFC 3986 percent-encoding, character classification, and SIMD/LUT string scan helpers.
+// RFC 3986 character classification LUTs, SIMD/byte scan helpers, and percent-encoding.
 
 import core.bits as bits
 import core.mem as mem
@@ -217,6 +217,51 @@ fun EqualsRange(s: String, start: I64, end: I64, expected: String) -> Bool {
 	StartsWithAt(s, start, expected)
 }
 
+/// Zero-allocation lowercase match for common RFC 3986 schemes; returns static `.rodata` string
+/// when matched or falls back to `AsciiToLowerNeeded`.
+fun LowerSchemeFast(rawScheme: String) -> String {
+	let n = rawScheme.Len()
+	if n == 4 {
+		let b0 = rawScheme.ByteAt(0) | 0x20u8
+		let b1 = rawScheme.ByteAt(1) | 0x20u8
+		let b2 = rawScheme.ByteAt(2) | 0x20u8
+		let b3 = rawScheme.ByteAt(3) | 0x20u8
+		if b0 == b'h' && b1 == b't' && b2 == b't' && b3 == b'p' {
+			return "http"
+		}
+		if b0 == b'f' && b1 == b'i' && b2 == b'l' && b3 == b'e' {
+			return "file"
+		}
+		if b0 == b'd' && b1 == b'a' && b2 == b't' && b3 == b'a' {
+			return "data"
+		}
+	} else if n == 5 {
+		let b0 = rawScheme.ByteAt(0) | 0x20u8
+		let b1 = rawScheme.ByteAt(1) | 0x20u8
+		let b2 = rawScheme.ByteAt(2) | 0x20u8
+		let b3 = rawScheme.ByteAt(3) | 0x20u8
+		let b4 = rawScheme.ByteAt(4) | 0x20u8
+		if b0 == b'h' && b1 == b't' && b2 == b't' && b3 == b'p' && b4 == b's' {
+			return "https"
+		}
+	} else if n == 2 {
+		if (rawScheme.ByteAt(0) | 0x20u8) == b'w' && (rawScheme.ByteAt(1) | 0x20u8) == b's' {
+			return "ws"
+		}
+	} else if n == 3 {
+		let b0 = rawScheme.ByteAt(0) | 0x20u8
+		let b1 = rawScheme.ByteAt(1) | 0x20u8
+		let b2 = rawScheme.ByteAt(2) | 0x20u8
+		if b0 == b'w' && b1 == b's' && b2 == b's' {
+			return "wss"
+		}
+		if b0 == b'f' && b1 == b't' && b2 == b'p' {
+			return "ftp"
+		}
+	}
+	AsciiToLowerNeeded(rawScheme)
+}
+
 /// Returns `s` unchanged when already lowercase ASCII; otherwise allocates a lowercase copy.
 fun AsciiToLowerNeeded(s: String) -> String {
 	let n = s.Len()
@@ -384,22 +429,22 @@ unsafe fun WriteMaskedRawPtr(
 	w
 }
 
-/// `@NoGC` encodes `s` into `out` (caller guarantees `out.Len() >= s.Len() * 3`), starting at `firstBad`.
+/// `@NoGC` encodes `s` into `dp[0..)` (caller guarantees `n * 3` writable bytes), starting at `firstBad`.
 /// Returns total bytes written.
+// SAFETY: Caller guarantees `dp` has at least `s.Len() * 3` writable bytes and `firstBad` is in `[0, s.Len())`.
 @NoGC
-fun EncodeByMaskIntoBuf(s: String, mask: U8, spaceAsPlus: Bool, firstBad: I64, out: Slice[U8]) -> I64 {
+unsafe fun EncodeByMaskIntoPtr(s: String, mask: U8, spaceAsPlus: Bool, firstBad: I64, dp: *U8) -> I64 {
 	let n = s.Len()
 	let clsSl = URL_ASCII_CLS
 	let hexSl = HEX_UPPER_BYTES
 	var w = firstBad
-	fixed (s, clsSl, hexSl, out) {
-		// SAFETY: `s` has `n` bytes, `clsSl` has 256 entries, `hexSl` has 16 entries,
-		// and caller guarantees `out.Len() >= n * 3` (max 3 output bytes per input byte).
+	fixed (s, clsSl, hexSl) {
+		// SAFETY: `s` has `n` readable bytes, `clsSl` has 256 entries, `hexSl` has 16 entries,
+		// and caller guarantees `dp` has at least `n * 3` writable bytes (max 3 output bytes per input byte).
 		unsafe {
 			let sp = s.AsPtr()
 			let cp = clsSl.AsPtr()
 			let hp = hexSl.AsPtr()
-			let dp = out.AsPtr()
 			if firstBad > 0 {
 				mem.Copy(dp, sp, firstBad)
 			}
@@ -424,6 +469,18 @@ fun EncodeByMaskIntoBuf(s: String, mask: U8, spaceAsPlus: Bool, firstBad: I64, o
 		}
 	}
 	w
+}
+
+/// `@NoGC` encodes `s` into `out` (caller guarantees `out.Len() >= s.Len() * 3`), starting at `firstBad`.
+/// Returns total bytes written.
+@NoGC
+fun EncodeByMaskIntoBuf(s: String, mask: U8, spaceAsPlus: Bool, firstBad: I64, out: Slice[U8]) -> I64 {
+	fixed (out) {
+		// SAFETY: `out` is pinned and caller guarantees `out.Len() >= s.Len() * 3`.
+		unsafe {
+			return EncodeByMaskIntoPtr(s, mask, spaceAsPlus, firstBad, out.AsPtr())
+		}
+	}
 }
 
 /// Escapes `s` using `mask` against `URL_ASCII_CLS`, returning `s` without allocation when all bytes are safe.
@@ -457,10 +514,17 @@ fun AppendEscapedMaskInto(dst: List[U8], s: String, mask: U8, spaceAsPlus: Bool,
 		return n
 	}
 	if n <= 170 {
-		// SAFETY: `stackBuf[0..outLen)` is completely written by `EncodeByMaskIntoBuf` before reading.
-		let stackBuf: Array[U8, 512] = unsafe mem.Uninit[Array[U8, 512]]()
-		let outLen = EncodeByMaskIntoBuf(s, mask, spaceAsPlus, firstBad, stackBuf.AsSlice())
-		dst.AppendSlice(stackBuf.AsSlice()[0..outLen])
+		dst.Reserve(n * 3)
+		var outLen: I64 = 0
+		fixed (dst) {
+			// SAFETY: `dst` is pinned and `dst.Reserve(n * 3)` guarantees `cap(dst) >= startLen + n * 3`;
+			// `EncodeByMaskIntoPtr` writes `outLen <= n * 3` bytes starting at `dst.AsPtr() + startLen`,
+			// so `SetLen(startLen + outLen)` exposes only initialized bytes within capacity.
+			unsafe {
+				outLen = EncodeByMaskIntoPtr(s, mask, spaceAsPlus, firstBad, dst.AsPtr() + startLen)
+				dst.SetLen(startLen + outLen)
+			}
+		}
 		return outLen
 	}
 	dst.Reserve(n + 16)
@@ -513,306 +577,4 @@ pub fun QueryEscape(s: String) -> String {
 /// Escapes a single URL path segment (`'/'`, `'?'`, `'#'`, `':'`, `' '` and non-ASCII bytes are percent-encoded).
 pub fun PathEscape(s: String) -> String {
 	EscapeByMask(s, CLS_SEGMENT, false)
-}
-
-/// Finds the first `'%'` (or `'+'` when `plusAsSpace`) in `s` using 16-byte SIMD, or `-1` if none.
-@NoGC
-fun FindFirstEscapeTrigger(s: String, plusAsSpace: Bool) -> I64 {
-	let n = s.Len()
-	fixed (s) {
-		// SAFETY: `s` is pinned for `n` readable bytes; SIMD loop checks `n - i >= 16`.
-		unsafe {
-			let sp = s.AsPtr()
-			let pctVec = simd.U8x16.Splat(b'%')
-			var i = 0
-			if plusAsSpace {
-				let plusVec = simd.U8x16.Splat(b'+')
-				for n - i >= 16 {
-					let v = simd.U8x16.Load(sp + i)
-					let m = v.EqMask(pctVec) | v.EqMask(plusVec)
-					if m != 0u32 {
-						return i + bits.TrailingZeros32(m)
-					}
-					i += 16
-				}
-				for i < n {
-					let b = *(sp + i)
-					if b == b'%' || b == b'+' {
-						return i
-					}
-					i += 1
-				}
-			} else {
-				for n - i >= 16 {
-					let m = simd.U8x16.Load(sp + i).EqMask(pctVec)
-					if m != 0u32 {
-						return i + bits.TrailingZeros32(m)
-					}
-					i += 16
-				}
-				for i < n {
-					if *(sp + i) == b'%' {
-						return i
-					}
-					i += 1
-				}
-			}
-		}
-	}
-	-1
-}
-
-/// `@NoGC` percent-decodes `s` into `out` (caller guarantees `out.Len() >= s.Len()`), starting at `firstEsc`.
-/// Returns decoded byte count, or `-1` on invalid `%XX` escape.
-@NoGC
-fun DecodePercentIntoBuf(s: String, plusAsSpace: Bool, firstEsc: I64, out: Slice[U8]) -> I64 {
-	let n = s.Len()
-	let hexSl = HEX_DEC_LUT
-	var w = firstEsc
-	fixed (s, hexSl, out) {
-		// SAFETY: `s` has `n` readable bytes, `hexSl` has 256 entries indexed by `U8`,
-		// and `out` has at least `n` writable bytes (`w <= i <= n`).
-		unsafe {
-			let sp = s.AsPtr()
-			let hp = hexSl.AsPtr()
-			let dp = out.AsPtr()
-			if firstEsc > 0 {
-				mem.Copy(dp, sp, firstEsc)
-			}
-			var i = firstEsc
-			for i < n {
-				let b = *(sp + i)
-				if b == b'%' {
-					if i + 2 >= n {
-						return -1
-					}
-					let hi = *(hp + *(sp + i + 1) as I64) as I64
-					let lo = *(hp + *(sp + i + 2) as I64) as I64
-					if (hi | lo) < 0 {
-						return -1
-					}
-					*(dp + w) = ((hi << 4) | lo) as U8
-					w += 1
-					i += 3
-				} else if plusAsSpace && b == b'+' {
-					*(dp + w) = b' '
-					w += 1
-					i += 1
-				} else {
-					*(dp + w) = b
-					w += 1
-					i += 1
-				}
-			}
-		}
-	}
-	w
-}
-
-fun UnescapeInternal(s: String, plusAsSpace: Bool) -> String ! UrlError {
-	let firstEsc = FindFirstEscapeTrigger(s, plusAsSpace)
-	if firstEsc < 0 {
-		return .Ok(s)
-	}
-	let n = s.Len()
-	if n <= 512 {
-		// SAFETY: `stackBuf[0..outLen)` is completely written by `EncodeByMaskIntoBuf` before reading.
-		let stackBuf: Array[U8, 512] = unsafe mem.Uninit[Array[U8, 512]]()
-		let outLen = DecodePercentIntoBuf(s, plusAsSpace, firstEsc, stackBuf.AsSlice())
-		if outLen < 0 {
-			return .Err(UrlError.New(.InvalidEncoding, "invalid percent-encoding sequence"))
-		}
-		return .Ok(String.FromBytes(stackBuf.AsSlice()[0..outLen]))
-	}
-	let dst = List[U8].WithCapacity(n)
-	_ = try UnescapeIntoInternal(s, plusAsSpace, firstEsc, dst)
-	.Ok(String.FromBytes(dst.AsSlice()))
-}
-
-fun UnescapeIntoInternal(s: String, plusAsSpace: Bool, firstEsc: I64, dst: List[U8]) -> I64 ! UrlError {
-	let startLen = dst.Len()
-	let n = s.Len()
-	if n == 0 {
-		return .Ok(0)
-	}
-	let sb = s.Bytes()
-	if firstEsc < 0 {
-		dst.AppendSlice(sb)
-		return .Ok(n)
-	}
-	if n <= 512 {
-		// SAFETY: `stackBuf[0..outLen)` is completely written by `EncodeByMaskIntoBuf` before reading.
-		let stackBuf: Array[U8, 512] = unsafe mem.Uninit[Array[U8, 512]]()
-		let outLen = DecodePercentIntoBuf(s, plusAsSpace, firstEsc, stackBuf.AsSlice())
-		if outLen < 0 {
-			return .Err(UrlError.New(.InvalidEncoding, "invalid percent-encoding sequence"))
-		}
-		dst.AppendSlice(stackBuf.AsSlice()[0..outLen])
-		return .Ok(outLen)
-	}
-	dst.Reserve(n)
-	if firstEsc > 0 {
-		dst.AppendSlice(sb[0..firstEsc])
-	}
-	var i = firstEsc
-	var runStart = firstEsc
-	for i < n {
-		let b = sb[i]
-		if b == b'%' {
-			if i > runStart {
-				dst.AppendSlice(sb[runStart..i])
-			}
-			if i + 2 >= n {
-				for dst.Len() > startLen {
-					_ = dst.Pop()
-				}
-				return .Err(UrlError.New(.InvalidEncoding, "invalid percent-encoding sequence"))
-			}
-			let hi = HEX_DEC_LUT[sb[i + 1] as I64] as I64
-			let lo = HEX_DEC_LUT[sb[i + 2] as I64] as I64
-			if (hi | lo) < 0 {
-				for dst.Len() > startLen {
-					_ = dst.Pop()
-				}
-				return .Err(UrlError.New(.InvalidEncoding, "invalid percent-encoding sequence"))
-			}
-			dst.Push(((hi << 4) | lo) as U8)
-			i += 3
-			runStart = i
-		} else if plusAsSpace && b == b'+' {
-			if i > runStart {
-				dst.AppendSlice(sb[runStart..i])
-			}
-			dst.Push(b' ')
-			i += 1
-			runStart = i
-		} else {
-			i += 1
-		}
-	}
-	if runStart < n {
-		dst.AppendSlice(sb[runStart..n])
-	}
-	.Ok(dst.Len() - startLen)
-}
-
-/// Unescapes a query or form-encoded string (`'+'` becomes `' '` and `%XX` becomes the corresponding byte).
-pub fun QueryUnescape(s: String) -> String ! UrlError {
-	UnescapeInternal(s, true)
-}
-
-/// Unescapes a query or form-encoded string directly into `dst`, returning bytes appended.
-/// Leaves `dst` unchanged on `.Err(.InvalidEncoding)`.
-pub fun QueryUnescapeInto(s: String, dst: List[U8]) -> I64 ! UrlError {
-	let firstEsc = FindFirstEscapeTrigger(s, true)
-	UnescapeIntoInternal(s, true, firstEsc, dst)
-}
-
-/// Unescapes a percent-encoded path or URI component (`'+'` is preserved literally).
-pub fun PathUnescape(s: String) -> String ! UrlError {
-	UnescapeInternal(s, false)
-}
-
-/// Unescapes a percent-encoded path or URI component directly into `dst`, returning bytes appended.
-/// Leaves `dst` unchanged on `.Err(.InvalidEncoding)`.
-pub fun PathUnescapeInto(s: String, dst: List[U8]) -> I64 ! UrlError {
-	let firstEsc = FindFirstEscapeTrigger(s, false)
-	UnescapeIntoInternal(s, false, firstEsc, dst)
-}
-
-/// Appends full URL path `p` directly into `dst`, escaping unsafe bytes (and leading `:` when disallowed).
-fun AppendEscapedFullPathInto(dst: List[U8], p: String, allowLeadingColon: Bool) {
-	let n = p.Len()
-	if n == 0 {
-		return
-	}
-	let sb = p.Bytes()
-	var seenSlash = false
-	var runStart = 0
-	var i = 0
-	for i < n {
-		let b = sb[i]
-		if b == b'/' {
-			seenSlash = true
-			i += 1
-		} else if (b == b':' && !allowLeadingColon && !seenSlash) || !IsFullPathSafe(b) {
-			if i > runStart {
-				dst.AppendSlice(sb[runStart..i])
-			}
-			AppendPctHexBytes(dst, b)
-			i += 1
-			runStart = i
-		} else {
-			i += 1
-		}
-	}
-	if runStart < n {
-		dst.AppendSlice(sb[runStart..n])
-	}
-}
-
-fun EscapeFullPath(p: String, allowLeadingColon: Bool) -> String {
-	let n = p.Len()
-	var badCount: I64 = 0
-	var seenSlash = false
-	var i = 0
-	for i < n {
-		let b = p.ByteAt(i)
-		if b == b'/' {
-			seenSlash = true
-		} else if (b == b':' && !allowLeadingColon && !seenSlash) || !IsFullPathSafe(b) {
-			badCount += 1
-		}
-		i += 1
-	}
-	if badCount == 0 {
-		return p
-	}
-	let dst = List[U8].WithCapacity(n + badCount * 2)
-	AppendEscapedFullPathInto(dst, p, allowLeadingColon)
-	String.FromBytes(dst.AsSlice())
-}
-
-fun AppendEscapedUserinfoInto(dst: List[U8], s: String) {
-	let firstBad = FindFirstDisallowed(s, CLS_USERINFO)
-	_ = AppendEscapedMaskInto(dst, s, CLS_USERINFO, false, firstBad)
-}
-
-fun AppendEscapedFragmentInto(dst: List[U8], s: String) {
-	let firstBad = FindFirstDisallowed(s, CLS_FRAGMENT)
-	_ = AppendEscapedMaskInto(dst, s, CLS_FRAGMENT, false, firstBad)
-}
-
-fun AppendEscapedHostInto(dst: List[U8], host: String) {
-	let n = host.Len()
-	if n == 0 {
-		return
-	}
-	let isV6 = IndexOfByte(host, b':') >= 0
-	if isV6 {
-		dst.Push(b'[')
-	}
-	let sb = host.Bytes()
-	var runStart = 0
-	var i = 0
-	for i < n {
-		let b = sb[i]
-		let ok = (isV6 && b == b':') || (URL_ASCII_CLS[b as I64] & (CLS_UNRESERVED | CLS_SUBDELIM)) != 0u8
-		if ok {
-			i += 1
-		} else {
-			if i > runStart {
-				dst.AppendSlice(sb[runStart..i])
-			}
-			AppendPctHexBytes(dst, b)
-			i += 1
-			runStart = i
-		}
-	}
-	if runStart < n {
-		dst.AppendSlice(sb[runStart..n])
-	}
-	if isV6 {
-		dst.Push(b']')
-	}
 }
